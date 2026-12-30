@@ -2,9 +2,11 @@
 
 这个私有仓库用于在 GitHub Actions 上编译 ARM64 共存版。工作流拉取 [hg552/eSIM-Matrix 的固定版本](https://github.com/hg552/eSIM-Matrix/tree/429bea2d34e6bb57d4db66534f3524d9eaef37e8)，应用补丁，测试 Wi-Fi 通话界面、告警和命令，再检查 APK 的签名、包名、版本号、网关服务和 Rust 原生库。
 
-### 1.4.7-tg2（148，待打包）
+### 1.4.7-tg3（149）
 
-可以直接更新上一版 eSIM-Matrix TG（147）。请保留现有安装和数据。此版本在没有系统 Wi-Fi 通话插件的网关引擎中省略该控制卡片，避免把页面加载误报成订阅表写入失败。无需为此授予 root 权限，不改变手机的 Wi-Fi 通话设置。
+可以覆盖更新 eSIM-Matrix TG（147、148）。请保留现有安装和数据。之前的低电量和高温提醒、远程开机及 Wi-Fi 通话提示修复都已保留。
+
+网络状态页和 TG 的 `/status` 支持 Android 10 及以上版本。Android 10、11 使用 PhoneStateListener，Android 12 及以上使用 TelephonyCallback。打开网络状态页时，请允许读取电话状态。查询状态不需要 root 或通话记录权限。卡槽、运营商、注册、漫游和信号取自 Android 报告的活动订阅。Android 10 没有分域注册详情，仅数据联网时显示的注册结果可能有差异。
 
 进入 **Actions → Build eSIM-Matrix TG → Run workflow**，选择 `main`。默认只运行测试。需要安装包时，勾选「测试通过后生成 Android 安装包」。成功后从本次运行的 **Artifacts** 下载 `eSIM-Matrix-TG-arm64`，解压后安装 APK。产物保留 14 天，不发布 Release。编译不需要 Telegram 凭据。
 

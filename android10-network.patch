@@ -1,0 +1,686 @@
+diff --git a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusPlugin.kt b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusPlugin.kt
+index daed10930604a361d105f1d77fde5cb9c5906fd7..de91f9ac9404f95a4f9a63b2f923dbab8e4774f5 100644
+--- a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusPlugin.kt
++++ b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusPlugin.kt
+@@ -22,6 +22,7 @@ import io.flutter.plugin.common.MethodChannel
+ import android.os.Handler
+ import android.os.Looper
+ import android.telephony.CellInfo
++import java.util.concurrent.Executor
+ import java.util.concurrent.Executors
+ 
+ class NetworkStatusPlugin :
+@@ -97,7 +98,8 @@ class NetworkStatusPlugin :
+     private var subscriptionsListener: SubscriptionManager.OnSubscriptionsChangedListener? = null
+     private var simStateReceiver: BroadcastReceiver? = null
+     private var currentError: String? = null
+-    private val registrations = linkedMapOf<Int, CallbackRegistration>()
++    // Each subscription retains its own listener and its matching unregister action.
++    private val registrations = linkedMapOf<Int, () -> Unit>()
+     private val snapshots = linkedMapOf<Int, SubscriptionSnapshot>()
+     private val kickExecutor = Executors.newSingleThreadExecutor { r ->
+         Thread(r, "network-status-kick").apply { isDaemon = true }
+@@ -115,6 +117,7 @@ class NetworkStatusPlugin :
+     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+         when (call.method) {
+             "isSupported" -> result.success(isSupported(appContext))
++            "hasPhoneStatePermission" -> result.success(hasPhoneStatePermission(appContext))
+             "refresh" -> {
+                 // The page asks for data right after it subscribes, and the
+                 // platform's onListen can still be in flight at that moment.
+@@ -195,17 +198,23 @@ class NetworkStatusPlugin :
+     }
+ 
+     private fun isSupported(context: Context?): Boolean {
+-        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+-        return context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_SUBSCRIPTION)
++        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
++        // Before Android 13 the narrower subscription feature was not advertised.
++        val feature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            PackageManager.FEATURE_TELEPHONY_SUBSCRIPTION
++        } else {
++            PackageManager.FEATURE_TELEPHONY
++        }
++        return context.packageManager.hasSystemFeature(feature)
+     }
+ 
++    private fun hasPhoneStatePermission(context: Context?): Boolean =
++        context?.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) ==
++            PackageManager.PERMISSION_GRANTED
++
+     private fun availabilityError(context: Context?): String? {
+         if (!isSupported(context)) return "unsupported"
+-        if (context!!.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+-            PackageManager.PERMISSION_GRANTED
+-        ) {
+-            return "permission_required"
+-        }
++        if (!hasPhoneStatePermission(context)) return "permission_required"
+         return null
+     }
+ 
+@@ -233,7 +242,13 @@ class NetworkStatusPlugin :
+             }
+             subscriptionsListener = listener
+             try {
+-                manager.addOnSubscriptionsChangedListener(context.mainExecutor, listener)
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                    manager.addOnSubscriptionsChangedListener(context.mainExecutor, listener)
++                } else {
++                    // On Android 10 the listener uses the creating thread's looper.
++                    @Suppress("DEPRECATION")
++                    manager.addOnSubscriptionsChangedListener(listener)
++                }
+             } catch (_: SecurityException) {
+                 subscriptionsListener = null
+                 publishError("permission_required")
+@@ -349,7 +364,11 @@ class NetworkStatusPlugin :
+                 error = null,
+             )
+             if (subscriptionId !in registrations) {
+-                registerCallback(telephonyManager, subscriptionId)
++                if (subManager != null) {
++                    registerCallback(subManager, subscriptionId)
++                } else {
++                    updateSnapshot(subscriptionId) { it.copy(error = "telephony_unavailable") }
++                }
+             }
+         }
+ 
+@@ -358,32 +377,37 @@ class NetworkStatusPlugin :
+         return null
+     }
+ 
+-    @SuppressLint("MissingPermission")
+-    @RequiresApi(Build.VERSION_CODES.S)
+-    private fun registerCallback(baseManager: TelephonyManager, subscriptionId: Int) {
+-        val context = appContext ?: return
+-        val manager = baseManager.createForSubscriptionId(subscriptionId)
+-        val callback = SubscriptionTelephonyCallback(
+-            onServiceState = { serviceState, roaming, liveCarrier ->
+-                updateSnapshot(subscriptionId) {
+-                    it.copy(
+-                        serviceState = serviceState,
+-                        roaming = roaming,
+-                        carrierName = liveCarrier ?: it.carrierName,
+-                        error = null,
+-                    )
+-                }
+-            },
+-            onSignalStrength = { dbm, level ->
+-                updateSnapshot(subscriptionId) {
+-                    it.copy(signalDbm = dbm, signalLevel = level, error = null)
+-                }
+-            },
+-        )
++    private inner class SubscriptionUpdates(private val subscriptionId: Int) {
++        fun serviceChanged(value: ServiceState) {
++            val (state, roaming, carrier) = extractServiceState(value)
++            updateSnapshot(subscriptionId) {
++                it.copy(
++                    serviceState = state,
++                    roaming = roaming,
++                    carrierName = carrier ?: it.carrierName,
++                    error = null,
++                )
++            }
++        }
+ 
++        @RequiresApi(Build.VERSION_CODES.Q)
++        fun signalChanged(value: SignalStrength) {
++            val (dbm, level) = extractSignalStrength(value)
++            updateSnapshot(subscriptionId) {
++                it.copy(signalDbm = dbm, signalLevel = level, error = null)
++            }
++        }
++    }
++
++    private fun registerCallback(manager: TelephonyManager, subscriptionId: Int) {
++        val executor = appContext?.mainExecutor ?: return
++        val updates = SubscriptionUpdates(subscriptionId)
+         try {
+-            manager.registerTelephonyCallback(context.mainExecutor, callback)
+-            registrations[subscriptionId] = CallbackRegistration(manager, callback)
++            registrations[subscriptionId] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                SubscriptionTelephonyCallback(updates).register(manager, executor)
++            } else {
++                registerPhoneStateListener(manager, executor, updates)
++            }
+         } catch (_: SecurityException) {
+             updateSnapshot(subscriptionId) { it.copy(error = "permission_required") }
+         } catch (_: RuntimeException) {
+@@ -391,6 +415,29 @@ class NetworkStatusPlugin :
+         }
+     }
+ 
++    @RequiresApi(Build.VERSION_CODES.Q)
++    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
++    @SuppressLint("MissingPermission")
++    private fun registerPhoneStateListener(
++        manager: TelephonyManager,
++        executor: Executor,
++        updates: SubscriptionUpdates,
++    ): () -> Unit {
++        val listener = object : android.telephony.PhoneStateListener(executor) {
++            override fun onServiceStateChanged(serviceState: ServiceState) =
++                updates.serviceChanged(serviceState)
++
++            override fun onSignalStrengthsChanged(signalStrength: SignalStrength) =
++                updates.signalChanged(signalStrength)
++        }
++        manager.listen(
++            listener,
++            android.telephony.PhoneStateListener.LISTEN_SERVICE_STATE or
++                android.telephony.PhoneStateListener.LISTEN_SIGNAL_STRENGTHS,
++        )
++        return { manager.listen(listener, android.telephony.PhoneStateListener.LISTEN_NONE) }
++    }
++
+     private fun updateSnapshot(
+         subscriptionId: Int,
+         transform: (SubscriptionSnapshot) -> SubscriptionSnapshot,
+@@ -400,11 +447,10 @@ class NetworkStatusPlugin :
+         publish()
+     }
+ 
+-    @RequiresApi(Build.VERSION_CODES.S)
+     private fun removeRegistration(subscriptionId: Int) {
+-        val registration = registrations.remove(subscriptionId) ?: return
++        val unregister = registrations.remove(subscriptionId) ?: return
+         try {
+-            registration.manager.unregisterTelephonyCallback(registration.callback)
++            unregister()
+         } catch (_: RuntimeException) {
+             // The subscription may already have disappeared from the telephony service.
+         }
+@@ -426,11 +472,7 @@ class NetworkStatusPlugin :
+         simStateReceiver = null
+         subscriptionsListener = null
+         subscriptionManager = null
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+-            registrations.keys.toList().forEach(::removeRegistration)
+-        } else {
+-            registrations.clear()
+-        }
++        registrations.keys.toList().forEach(::removeRegistration)
+         snapshots.clear()
+         currentError = null
+     }
+@@ -452,11 +494,6 @@ class NetworkStatusPlugin :
+             .map(SubscriptionSnapshot::toMap),
+     )
+ 
+-    private data class CallbackRegistration(
+-        val manager: TelephonyManager,
+-        val callback: TelephonyCallback,
+-    )
+-
+     private data class SubscriptionSnapshot(
+         val subscriptionId: Int,
+         val slotIndex: Int,
+@@ -481,21 +518,23 @@ class NetworkStatusPlugin :
+         )
+     }
+ 
++    // Keep all direct references to Android 12's TelephonyCallback in this class.
+     @RequiresApi(Build.VERSION_CODES.S)
+     private class SubscriptionTelephonyCallback(
+-        private val onServiceState: (Int, Boolean, String?) -> Unit,
+-        private val onSignalStrength: (Int?, Int) -> Unit,
++        private val updates: SubscriptionUpdates,
+     ) : TelephonyCallback(),
+         TelephonyCallback.ServiceStateListener,
+         TelephonyCallback.SignalStrengthsListener {
+-        override fun onServiceStateChanged(serviceState: ServiceState) {
+-            val (state, roaming, carrier) = extractServiceState(serviceState)
+-            onServiceState(state, roaming, carrier)
++        @SuppressLint("MissingPermission")
++        fun register(manager: TelephonyManager, executor: Executor): () -> Unit {
++            manager.registerTelephonyCallback(executor, this)
++            return { manager.unregisterTelephonyCallback(this) }
+         }
+ 
+-        override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
+-            val (strongestDbm, level) = extractSignalStrength(signalStrength)
+-            onSignalStrength(strongestDbm, level)
+-        }
++        override fun onServiceStateChanged(serviceState: ServiceState) =
++            updates.serviceChanged(serviceState)
++
++        override fun onSignalStrengthsChanged(signalStrength: SignalStrength) =
++            updates.signalChanged(signalStrength)
+     }
+ }
+diff --git a/l10n/app_en.arb b/l10n/app_en.arb
+index 8ca6df812b48905f05421bc462b4d947d4e62784..272bdd6d4ba7d9389cbfd5f3d6da7fda5c9db04d 100644
+--- a/l10n/app_en.arb
++++ b/l10n/app_en.arb
+@@ -10,7 +10,7 @@
+   "networkStatusGrantPermission": "Grant phone-state permission",
+   "networkStatusNoSubscriptions": "Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.",
+   "networkStatusUnavailable": "Android could not provide subscription status on this device.",
+-  "networkStatusUnsupported": "Live status requires Android 12 or later and telephony subscription support.",
++  "networkStatusUnsupported": "Live status requires Android 10 or later and telephony subscription support.",
+   "networkStatusSubscription": "Subscription",
+   "networkStatusCarrier": "Carrier",
+   "networkStatusSlot": "SIM slot {slot}",
+diff --git a/l10n/app_zh.arb b/l10n/app_zh.arb
+index e8f510699cde4176f7870ec7c01cd19b4ff78750..ce716407d314ecb0b7ac11b6d27ec9375ea2e2b8 100644
+--- a/l10n/app_zh.arb
++++ b/l10n/app_zh.arb
+@@ -10,7 +10,7 @@
+   "networkStatusGrantPermission": "授予电话状态权限",
+   "networkStatusNoSubscriptions": "Android 未报告活动订阅。仅通过 OMAPI 暴露的可插拔 eUICC 可能不会显示在这里。",
+   "networkStatusUnavailable": "Android 无法在此设备上提供订阅状态。",
+-  "networkStatusUnsupported": "实时状态需要 Android 12 或更高版本及可用的电话订阅服务。",
++  "networkStatusUnsupported": "实时状态需要 Android 10 或更高版本及可用的电话订阅服务。",
+   "networkStatusSubscription": "订阅",
+   "networkStatusCarrier": "运营商",
+   "networkStatusSlot": "SIM 卡槽 {slot}",
+diff --git a/lib/l10n/app_localizations.dart b/lib/l10n/app_localizations.dart
+index 53730012703ad9b0ff3d88de4f4e24ee647bdafa..701b325583ee18a9f4c18ef0c09de5aacb32a8e5 100644
+--- a/lib/l10n/app_localizations.dart
++++ b/lib/l10n/app_localizations.dart
+@@ -182,7 +182,7 @@ abstract class AppLocalizations {
+   /// No description provided for @networkStatusUnsupported.
+   ///
+   /// In en, this message translates to:
+-  /// **'Live status requires Android 12 or later and telephony subscription support.'**
++  /// **'Live status requires Android 10 or later and telephony subscription support.'**
+   String get networkStatusUnsupported;
+ 
+   /// No description provided for @networkStatusSubscription.
+diff --git a/lib/l10n/app_localizations_de.dart b/lib/l10n/app_localizations_de.dart
+index e376b6ec10d5d5cb4bc05955ab04d873f21fb2b9..ee3c022ef528063965e2a79e4694880cf675e85d 100644
+--- a/lib/l10n/app_localizations_de.dart
++++ b/lib/l10n/app_localizations_de.dart
+@@ -50,7 +50,7 @@ class AppLocalizationsDe extends AppLocalizations {
+ 
+   @override
+   String get networkStatusUnsupported =>
+-      'Live status requires Android 12 or later and telephony subscription support.';
++      'Live status requires Android 10 or later and telephony subscription support.';
+ 
+   @override
+   String get networkStatusSubscription => 'Subscription';
+diff --git a/lib/l10n/app_localizations_en.dart b/lib/l10n/app_localizations_en.dart
+index 69210c794896aca1458252610e5567d035b49062..9b4d954c40b881025d9e2ef9792d15a84acdfe55 100644
+--- a/lib/l10n/app_localizations_en.dart
++++ b/lib/l10n/app_localizations_en.dart
+@@ -50,7 +50,7 @@ class AppLocalizationsEn extends AppLocalizations {
+ 
+   @override
+   String get networkStatusUnsupported =>
+-      'Live status requires Android 12 or later and telephony subscription support.';
++      'Live status requires Android 10 or later and telephony subscription support.';
+ 
+   @override
+   String get networkStatusSubscription => 'Subscription';
+diff --git a/lib/l10n/app_localizations_es.dart b/lib/l10n/app_localizations_es.dart
+index 16e7acf7f0f1a53c12b7c6e6ccc62156a8dd4657..cff5e95d02fe14522d51bf88157ed3bfc3f11868 100644
+--- a/lib/l10n/app_localizations_es.dart
++++ b/lib/l10n/app_localizations_es.dart
+@@ -50,7 +50,7 @@ class AppLocalizationsEs extends AppLocalizations {
+ 
+   @override
+   String get networkStatusUnsupported =>
+-      'Live status requires Android 12 or later and telephony subscription support.';
++      'Live status requires Android 10 or later and telephony subscription support.';
+ 
+   @override
+   String get networkStatusSubscription => 'Subscription';
+diff --git a/lib/l10n/app_localizations_fr.dart b/lib/l10n/app_localizations_fr.dart
+index 7133c08965aa95b9d4d83c368db3bda9ef2f8575..0d3df93e403900ff10f6695e2d299d631cac6ec1 100644
+--- a/lib/l10n/app_localizations_fr.dart
++++ b/lib/l10n/app_localizations_fr.dart
+@@ -50,7 +50,7 @@ class AppLocalizationsFr extends AppLocalizations {
+ 
+   @override
+   String get networkStatusUnsupported =>
+-      'Live status requires Android 12 or later and telephony subscription support.';
++      'Live status requires Android 10 or later and telephony subscription support.';
+ 
+   @override
+   String get networkStatusSubscription => 'Subscription';
+diff --git a/lib/l10n/app_localizations_it.dart b/lib/l10n/app_localizations_it.dart
+index f45ca4cbc95147a44f95618fde6e5bda6093c73b..edbfdab5c89f7dbafdececeb8556a30d2fc22774 100644
+--- a/lib/l10n/app_localizations_it.dart
++++ b/lib/l10n/app_localizations_it.dart
+@@ -50,7 +50,7 @@ class AppLocalizationsIt extends AppLocalizations {
+ 
+   @override
+   String get networkStatusUnsupported =>
+-      'Live status requires Android 12 or later and telephony subscription support.';
++      'Live status requires Android 10 or later and telephony subscription support.';
+ 
+   @override
+   String get networkStatusSubscription => 'Subscription';
+diff --git a/lib/l10n/app_localizations_ja.dart b/lib/l10n/app_localizations_ja.dart
+index da2e35e9d4466c09870eaada3a737b0da6b7aa64..ed89f07bd02095fcecc73babf66260db6fff06d4 100644
+--- a/lib/l10n/app_localizations_ja.dart
++++ b/lib/l10n/app_localizations_ja.dart
+@@ -50,7 +50,7 @@ class AppLocalizationsJa extends AppLocalizations {
+ 
+   @override
+   String get networkStatusUnsupported =>
+-      'Live status requires Android 12 or later and telephony subscription support.';
++      'Live status requires Android 10 or later and telephony subscription support.';
+ 
+   @override
+   String get networkStatusSubscription => 'Subscription';
+diff --git a/lib/l10n/app_localizations_ko.dart b/lib/l10n/app_localizations_ko.dart
+index 2710d669150248ab84eaf64d31ffe7a6a14209c4..15883ee58ed6e50748b4601221d8111559e2df94 100644
+--- a/lib/l10n/app_localizations_ko.dart
++++ b/lib/l10n/app_localizations_ko.dart
+@@ -50,7 +50,7 @@ class AppLocalizationsKo extends AppLocalizations {
+ 
+   @override
+   String get networkStatusUnsupported =>
+-      'Live status requires Android 12 or later and telephony subscription support.';
++      'Live status requires Android 10 or later and telephony subscription support.';
+ 
+   @override
+   String get networkStatusSubscription => 'Subscription';
+diff --git a/lib/l10n/app_localizations_ru.dart b/lib/l10n/app_localizations_ru.dart
+index c8bbaca82799f172cfce4683743a393036162ee4..db1cbda09dd3be70678ca5d6bf59e333ad592725 100644
+--- a/lib/l10n/app_localizations_ru.dart
++++ b/lib/l10n/app_localizations_ru.dart
+@@ -50,7 +50,7 @@ class AppLocalizationsRu extends AppLocalizations {
+ 
+   @override
+   String get networkStatusUnsupported =>
+-      'Live status requires Android 12 or later and telephony subscription support.';
++      'Live status requires Android 10 or later and telephony subscription support.';
+ 
+   @override
+   String get networkStatusSubscription => 'Subscription';
+diff --git a/lib/l10n/app_localizations_zh.dart b/lib/l10n/app_localizations_zh.dart
+index 335654201c0269586fc6a3d5464e073748b02f0a..c9de107e4fcf145507c8446b473c57522f0e03ca 100644
+--- a/lib/l10n/app_localizations_zh.dart
++++ b/lib/l10n/app_localizations_zh.dart
+@@ -46,7 +46,7 @@ class AppLocalizationsZh extends AppLocalizations {
+   String get networkStatusUnavailable => 'Android 无法在此设备上提供订阅状态。';
+ 
+   @override
+-  String get networkStatusUnsupported => '实时状态需要 Android 12 或更高版本及可用的电话订阅服务。';
++  String get networkStatusUnsupported => '实时状态需要 Android 10 或更高版本及可用的电话订阅服务。';
+ 
+   @override
+   String get networkStatusSubscription => '订阅';
+diff --git a/lib/pages/network_status_page.dart b/lib/pages/network_status_page.dart
+index 7a8f1dc8ec06a4b1626aaa4f8c62e65fbceb0020..bb06f4afab78e429d2b66c894fe99c0264ab6857 100644
+--- a/lib/pages/network_status_page.dart
++++ b/lib/pages/network_status_page.dart
+@@ -79,21 +79,25 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+     }
+   }
+ 
+-  Future<void> _checkPermission() async {
++  Future<void> _checkPermission({bool request = false}) async {
++    if (request) setState(() => _checkingPermission = true);
+     try {
+-      final status = await Permission.phone.status;
++      final status = request ? await Permission.phone.request() : null;
++      final granted = await _service.hasPhoneStatePermission();
++      final permanentlyDenied = !granted &&
++          (status ?? await Permission.phone.status).isPermanentlyDenied;
+       if (!mounted) return;
+       setState(() {
+-        _permissionGranted = status.isGranted;
+-        _permissionPermanentlyDenied = status.isPermanentlyDenied;
++        _permissionGranted = granted;
++        _permissionPermanentlyDenied = permanentlyDenied;
+         _checkingPermission = false;
+-        if (!status.isGranted) {
++        if (!granted) {
+           _subscriptions = const [];
+           _error = null;
+           _loadingStatus = false;
+         }
+       });
+-      if (status.isGranted) {
++      if (granted) {
+         _startListening();
+       } else {
+         await _stopListening();
+@@ -107,28 +111,6 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+     }
+   }
+ 
+-  Future<void> _requestPermission() async {
+-    setState(() => _checkingPermission = true);
+-    try {
+-      final status = await Permission.phone.request();
+-      if (!mounted) return;
+-      setState(() {
+-        _permissionGranted = status.isGranted;
+-        _permissionPermanentlyDenied = status.isPermanentlyDenied;
+-        _checkingPermission = false;
+-      });
+-      if (status.isGranted) {
+-        _startListening();
+-      }
+-    } catch (_) {
+-      if (!mounted) return;
+-      setState(() {
+-        _checkingPermission = false;
+-        _error = 'telephony_unavailable';
+-      });
+-    }
+-  }
+-
+   void _openSettings() {
+     unawaited(openAppSettings());
+   }
+@@ -263,7 +245,7 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+                 ? null
+                 : _permissionPermanentlyDenied
+                 ? _openSettings
+-                : _requestPermission,
++                : () => _checkPermission(request: true),
+             icon: const Icon(Icons.phonelink_lock_outlined),
+             label: Text(
+               _permissionPermanentlyDenied
+@@ -412,7 +394,7 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+                 child: Center(child: CircularProgressIndicator()),
+               )
+             else if (!_supported)
+-              _buildMessageCard(l10n.networkStatusUnsupported)
++              _buildMessageCard(_errorMessage(l10n, _error ?? 'unsupported'))
+             else if (!_permissionGranted)
+               _buildPermissionCard(l10n)
+             else if (_error != null)
+diff --git a/lib/services/network_status_service.dart b/lib/services/network_status_service.dart
+index 1a0e99baf7048c725524421a863d44225c7d9397..dae8df159ab3512cb9ef2a63d12d98d25e7b4fd1 100644
+--- a/lib/services/network_status_service.dart
++++ b/lib/services/network_status_service.dart
+@@ -108,18 +108,23 @@ class NetworkStatusService {
+   static const EventChannel _eventChannel = EventChannel(
+     'ee.nekoko.network_status/events',
+   );
+-  static Stream<NetworkStatusUpdate>? _sharedUpdates;
++  // EventChannel already starts and stops with its first and last listeners.
++  // Cancelling an extra asBroadcastStream wrapper would prevent a later
++  // page resume or gateway restart from receiving events.
++  static final Stream<NetworkStatusUpdate> _sharedUpdates = _eventChannel
++      .receiveBroadcastStream()
++      .map(NetworkStatusUpdate.fromPlatform);
+ 
+   Future<bool> isSupported() async =>
+       await _methodChannel.invokeMethod<bool>('isSupported') ?? false;
+ 
+-  Stream<NetworkStatusUpdate> get updates =>
+-      _sharedUpdates ??= _eventChannel
+-          .receiveBroadcastStream()
+-          .map(NetworkStatusUpdate.fromPlatform)
+-          .asBroadcastStream(
+-            onCancel: (subscription) => subscription.cancel(),
+-          );
++  // The gateway also declares READ_CALL_LOG. A denial of that separate
++  // permission must not hide a subscription the user allowed us to read.
++  Future<bool> hasPhoneStatePermission() async =>
++      await _methodChannel.invokeMethod<bool>('hasPhoneStatePermission') ??
++      false;
++
++  Stream<NetworkStatusUpdate> get updates => _sharedUpdates;
+ 
+   /// Re-reads the live state and returns it.
+   ///
+diff --git a/test/services/network_status_service_test.dart b/test/services/network_status_service_test.dart
+index d548cb20d04dfa6d5dafc10458548488075b698b..ebb334b84063859bdf8d65936480b201d815e9f1 100644
+--- a/test/services/network_status_service_test.dart
++++ b/test/services/network_status_service_test.dart
+@@ -28,6 +28,59 @@ void main() {
+ 
+   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+ 
++  test('page and gateway share events and can listen after both stop', () async {
++    const events = MethodChannel('ee.nekoko.network_status/events');
++    final calls = <String>[];
++    messenger.setMockMethodCallHandler(events, (call) async {
++      calls.add(call.method);
++      return null;
++    });
++    addTearDown(() => messenger.setMockMethodCallHandler(events, null));
++
++    Future<void> emit(int signal) async {
++      await messenger.handlePlatformMessage(
++        events.name,
++        events.codec.encodeSuccessEnvelope(payload(signal: signal)),
++        (_) {},
++      );
++      await Future<void>.delayed(Duration.zero);
++    }
++
++    final pageSignals = <int?>[];
++    final gatewaySignals = <int?>[];
++    final page = const NetworkStatusService().updates.listen(
++      (update) => pageSignals.add(update.subscriptions.single.signalDbm),
++    );
++    addTearDown(page.cancel);
++    final gateway = const NetworkStatusService().updates.listen(
++      (update) => gatewaySignals.add(update.subscriptions.single.signalDbm),
++    );
++    addTearDown(gateway.cancel);
++    await emit(-85);
++    expect(calls, ['listen']);
++    expect(pageSignals, [-85]);
++    expect(gatewaySignals, [-85]);
++
++    await page.cancel();
++    await emit(-90);
++    expect(calls, ['listen']);
++    expect(pageSignals, [-85]);
++    expect(gatewaySignals, [-85, -90]);
++    await gateway.cancel();
++    expect(calls, ['listen', 'cancel']);
++
++    final resumed = const NetworkStatusService().updates.listen(
++      (update) => pageSignals.add(update.subscriptions.single.signalDbm),
++    );
++    addTearDown(resumed.cancel);
++    await emit(-75);
++    expect(calls, ['listen', 'cancel', 'listen']);
++    expect(pageSignals, [-85, -75]);
++    expect(gatewaySignals, [-85, -90]);
++    await resumed.cancel();
++    expect(calls, ['listen', 'cancel', 'listen', 'cancel']);
++  });
++
+   test('refresh returns the live state instead of a bare acknowledgement', () async {
+     // The page asks for data immediately after subscribing; the answer has to
+     // carry the subscriptions, or it renders empty until the app restarts.
+diff --git a/test/widgets/network_status_page_test.dart b/test/widgets/network_status_page_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..62cc2b6eaa032d00cad70e33b79bfa25e3cd6508
+--- /dev/null
++++ b/test/widgets/network_status_page_test.dart
+@@ -0,0 +1,88 @@
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:nlpa2/l10n/app_localizations.dart';
++import 'package:nlpa2/pages/network_status_page.dart';
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  const channel = MethodChannel('ee.nekoko.network_status');
++  const events = MethodChannel('ee.nekoko.network_status/events');
++  const permissions = MethodChannel('flutter.baseflow.com/permissions/methods');
++  final messenger =
++      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++
++  tearDown(() {
++    for (final target in [channel, events, permissions]) {
++      messenger.setMockMethodCallHandler(target, null);
++    }
++  });
++
++  Future<AppLocalizations> showStatus(
++    WidgetTester tester, {
++    bool supported = true,
++    bool phoneState = true,
++  }) async {
++    messenger.setMockMethodCallHandler(events, (_) async => null);
++    // The broader phone group can be denied even with READ_PHONE_STATE.
++    messenger.setMockMethodCallHandler(permissions, (_) async => 0);
++    messenger.setMockMethodCallHandler(channel, (call) async {
++      switch (call.method) {
++        case 'isSupported':
++          return supported;
++        case 'hasPhoneStatePermission':
++          return phoneState;
++        case 'refresh':
++          expect(phoneState, isTrue);
++          return {
++            'subscriptions': [
++              {
++                'subscriptionId': 42,
++                'slotIndex': 1,
++                'displayName': 'SIM 2',
++                'carrierName': 'Test carrier',
++                'serviceState': 0,
++                'roaming': true,
++                'signalDbm': -91,
++                'signalLevel': 3,
++              },
++            ],
++          };
++        default:
++          throw StateError('Unexpected method ${call.method}');
++      }
++    });
++    await tester.pumpWidget(
++      const MaterialApp(
++        locale: Locale('zh'),
++        localizationsDelegates: AppLocalizations.localizationsDelegates,
++        supportedLocales: AppLocalizations.supportedLocales,
++        home: NetworkStatusPage(),
++      ),
++    );
++    await tester.pumpAndSettle();
++    return AppLocalizations.of(tester.element(find.byType(NetworkStatusPage)))!;
++  }
++
++  testWidgets('有电话状态权限时显示卡槽、运营商、注册、漫游及信号', (tester) async {
++    final l10n = await showStatus(tester);
++    expect(find.text(l10n.networkStatusUnsupported), findsNothing);
++    expect(find.text(l10n.networkStatusSlot(2)), findsOneWidget);
++    expect(find.text('Test carrier'), findsOneWidget);
++    expect(find.text(l10n.networkStatusInService), findsOneWidget);
++    expect(find.text(l10n.networkStatusYes), findsOneWidget);
++    expect(find.text('-91 dBm · 3/4'), findsOneWidget);
++  });
++
++  testWidgets('未授权时提示需要电话状态权限', (tester) async {
++    final l10n = await showStatus(tester, phoneState: false);
++    expect(find.text(l10n.networkStatusPermissionRequired), findsOneWidget);
++    expect(find.text(l10n.networkStatusUnsupported), findsNothing);
++  });
++
++  testWidgets('不支持电话订阅时提示 Android 10 兼容范围', (tester) async {
++    final l10n = await showStatus(tester, supported: false);
++    expect(l10n.networkStatusUnsupported, contains('Android 10'));
++    expect(find.text(l10n.networkStatusUnsupported), findsOneWidget);
++  });
++}
