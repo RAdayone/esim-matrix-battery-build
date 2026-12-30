@@ -1,0 +1,295 @@
+diff --git a/lib/widgets/vowifi_control_card.dart b/lib/widgets/vowifi_control_card.dart
+index f2659f5d53934af1858fa03f80524dfea7253043..2106ce6919ec2348085250c3609912e9ce6e8348 100644
+--- a/lib/widgets/vowifi_control_card.dart
++++ b/lib/widgets/vowifi_control_card.dart
+@@ -1,6 +1,7 @@
+ import 'dart:async';
+ 
+ import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
+ 
+ import '../l10n/app_localizations.dart';
+ import '../services/remote_profile_controller.dart';
+@@ -23,14 +24,14 @@ class VowifiControlCard extends StatefulWidget {
+   State<VowifiControlCard> createState() => _VowifiControlCardState();
+ }
+ 
++enum _WfcIssue { noSubscription, readFailed, writeFailed }
++
+ class _VowifiControlCardState extends State<VowifiControlCard> {
+   final VowifiService _platform = const VowifiService();
+ 
+-  VowifiCapabilities? _capabilities;
+   VowifiStatus? _status;
+-  bool _loading = true;
+   bool _busy = false;
+-  String? _error;
++  _WfcIssue? _issue;
+ 
+   @override
+   void initState() {
+@@ -39,36 +40,36 @@ class _VowifiControlCardState extends State<VowifiControlCard> {
+   }
+ 
+   Future<void> _load() async {
+-    setState(() {
+-      _loading = true;
+-      _error = null;
+-    });
++    VowifiStatus? status;
++    _WfcIssue? issue;
+     try {
+       final capabilities = await _platform.capabilities();
+-      final status = await widget.controller.vowifiStatus();
+       if (!mounted) return;
+-      setState(() {
+-        _capabilities = capabilities;
+-        _status = status;
+-        _loading = false;
+-        // A null status means the controller could not resolve which
+-        // subscription the selected reader serves. Saying so is more useful
+-        // than showing an empty card that looks like a bug.
+-        if (status == null) _error = 'no_subscription';
+-      });
+-    } catch (e) {
+-      if (!mounted) return;
+-      setState(() {
+-        _loading = false;
+-        _error = e.toString();
+-      });
++      if (capabilities.usable) {
++        status = await widget.controller.vowifiStatus();
++        if (status == null || status.error == 'no_subscription') {
++          issue = _WfcIssue.noSubscription;
++        } else if (!status.available) {
++          issue = _WfcIssue.readFailed;
++        }
++      }
++    } on MissingPluginException {
++      // The gateway's cached engine does not provide this optional channel.
++      // No subscription change was attempted.
++    } catch (_) {
++      issue = _WfcIssue.readFailed;
+     }
++    if (!mounted) return;
++    setState(() {
++      _status = status;
++      _issue = issue;
++    });
+   }
+ 
+   Future<void> _apply(Future<VowifiStatus?> Function() action) async {
+     setState(() {
+       _busy = true;
+-      _error = null;
++      _issue = null;
+     });
+     try {
+       final status = await action();
+@@ -76,38 +77,46 @@ class _VowifiControlCardState extends State<VowifiControlCard> {
+       setState(() {
+         _busy = false;
+         if (status == null) {
+-          _error = 'write_failed';
++          _issue = _WfcIssue.writeFailed;
++        } else if (!status.available) {
++          _issue = _WfcIssue.readFailed;
+         } else {
+           _status = status;
+         }
+       });
+-    } catch (e) {
++    } catch (_) {
+       if (!mounted) return;
+       setState(() {
+         _busy = false;
+-        _error = e.toString();
++        _issue = _WfcIssue.writeFailed;
+       });
+     }
+   }
+ 
+   Future<void> _reload() async {
+     setState(() => _busy = true);
+-    final ok = await widget.controller.reloadVowifi();
++    var ok = false;
++    try {
++      ok = await widget.controller.reloadVowifi();
++      if (ok && mounted) await _load();
++    } catch (_) {
++      // An IMS refresh failure is not a rejected subscription write.
++    }
+     if (!mounted) return;
+     setState(() => _busy = false);
+     final l10n = AppLocalizations.of(context)!;
+     ScaffoldMessenger.of(context).showSnackBar(
+-      SnackBar(content: Text(ok ? l10n.wfcReloaded : l10n.wfcWriteFailed)),
++      SnackBar(content: Text(ok ? l10n.wfcReloaded : l10n.deviceRefreshFailed)),
+     );
+-    if (ok) await _load();
+   }
+ 
+   @override
+   Widget build(BuildContext context) {
++    final status = _status;
++    final issue = _issue;
++    if (status == null && issue == null) return const SizedBox.shrink();
+     final l10n = AppLocalizations.of(context)!;
+     final theme = Theme.of(context);
+-    final capabilities = _capabilities;
+-    final status = _status;
+ 
+     return Padding(
+       padding: const EdgeInsets.only(bottom: 12),
+@@ -136,32 +145,15 @@ class _VowifiControlCardState extends State<VowifiControlCard> {
+                   ),
+               ],
+             ),
+-            if (_loading)
+-              const Padding(
+-                padding: EdgeInsets.symmetric(vertical: 20),
+-                child: Center(child: CircularProgressIndicator()),
+-              )
+-            else if (capabilities != null && !capabilities.usable)
+-              Padding(
+-                padding: const EdgeInsets.only(top: 12),
+-                child: Text(
+-                  l10n.wfcRootRequired,
+-                  style: theme.textTheme.bodySmall,
+-                ),
+-              )
+-            else if (_error == 'no_subscription')
+-              Padding(
+-                padding: const EdgeInsets.only(top: 12),
+-                child: Text(
+-                  l10n.wfcNoSubscription,
+-                  style: theme.textTheme.bodySmall,
+-                ),
+-              )
+-            else if (_error != null)
++            if (issue != null)
+               Padding(
+                 padding: const EdgeInsets.only(top: 12),
+                 child: Text(
+-                  '${l10n.wfcWriteFailed}\n$_error',
++                  switch (issue) {
++                    _WfcIssue.noSubscription => l10n.wfcNoSubscription,
++                    _WfcIssue.readFailed => l10n.networkStatusUnavailable,
++                    _WfcIssue.writeFailed => l10n.wfcWriteFailed,
++                  },
+                   style: theme.textTheme.bodySmall?.copyWith(
+                     color: theme.colorScheme.error,
+                   ),
+diff --git a/test/widgets/vowifi_control_card_test.dart b/test/widgets/vowifi_control_card_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e6072e17b1a3d31b43249b1c49762eb271e081e
+--- /dev/null
++++ b/test/widgets/vowifi_control_card_test.dart
+@@ -0,0 +1,107 @@
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:nlpa2/l10n/app_localizations.dart';
++import 'package:nlpa2/services/remote_profile_controller.dart';
++import 'package:nlpa2/services/vowifi_platform_service.dart';
++import 'package:nlpa2/widgets/vowifi_control_card.dart';
++
++class _Controller extends Fake implements RemoteProfileControl {
++  int reads = 0;
++  int writes = 0;
++  bool available = true;
++  bool throwOnRead = false;
++
++  @override
++  Future<VowifiStatus?> vowifiStatus() async {
++    reads++;
++    if (throwOnRead) throw PlatformException(code: 'read_failed');
++    return VowifiStatus.fromPlatform({
++      'available': available,
++      'subscriptionId': 1,
++      if (!available) 'error': 'siminfo_unreadable',
++    });
++  }
++
++  @override
++  Future<VowifiStatus?> setVowifiEnabled(bool enabled) async {
++    writes++;
++    return null;
++  }
++}
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  const channel = MethodChannel('ee.nekoko.vowifi');
++  final messenger =
++      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++  late _Controller controller;
++
++  setUp(() {
++    controller = _Controller();
++  });
++  tearDown(() => messenger.setMockMethodCallHandler(channel, null));
++
++  Future<AppLocalizations> pumpCard(
++    WidgetTester tester, {
++    bool? root = true,
++  }) async {
++    if (root != null) {
++      messenger.setMockMethodCallHandler(channel, (call) async {
++        expect(call.method, 'capabilities');
++        return {'root': root, 'telephony': true};
++      });
++    }
++    await tester.pumpWidget(
++      MaterialApp(
++        locale: const Locale('zh'),
++        localizationsDelegates: AppLocalizations.localizationsDelegates,
++        supportedLocales: AppLocalizations.supportedLocales,
++        home: Scaffold(
++          body: SingleChildScrollView(
++            child: VowifiControlCard(controller: controller),
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++    final context = tester.element(find.byType(VowifiControlCard));
++    final l10n = AppLocalizations.of(context)!;
++    expect(find.textContaining(l10n.wfcWriteFailed), findsNothing);
++    expect(controller.writes, 0);
++    return l10n;
++  }
++
++  testWidgets('缺少原生插件时隐藏 Wi-Fi 通话卡片', (tester) async {
++    final l10n = await pumpCard(tester, root: null);
++    expect(find.text(l10n.wfcTitle), findsNothing);
++    expect(controller.reads, 0);
++  });
++
++  testWidgets('没有 root 时不读取订阅状态', (tester) async {
++    await pumpCard(tester, root: false);
++    expect(controller.reads, 0);
++    expect(find.byType(SwitchListTile), findsNothing);
++  });
++
++  for (final throwOnRead in [true, false]) {
++    final reason = throwOnRead ? '读取异常' : '不可用';
++    testWidgets('订阅状态${reason}时提示无法查询并隐藏开关', (tester) async {
++      controller.throwOnRead = throwOnRead;
++      controller.available = false;
++      final l10n = await pumpCard(tester);
++      expect(controller.reads, 1);
++      expect(find.text(l10n.networkStatusUnavailable), findsOneWidget);
++      expect(find.byType(SwitchListTile), findsNothing);
++    });
++  }
++
++  testWidgets('用户切换开关且写入失败后才显示修改失败', (tester) async {
++    final l10n = await pumpCard(tester);
++    expect(find.byType(SwitchListTile), findsNWidgets(2));
++    await tester.tap(find.text(l10n.wfcEnabled));
++    await tester.pumpAndSettle();
++    expect(controller.writes, 1);
++    expect(find.textContaining(l10n.wfcWriteFailed), findsOneWidget);
++  });
++}

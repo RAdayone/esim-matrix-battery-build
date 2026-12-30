@@ -1,6 +1,10 @@
 # eSIM-Matrix TG
 
-这个私有仓库用于在 GitHub Actions 上编译 ARM64 共存版。工作流拉取 [hg552/eSIM-Matrix 的固定版本](https://github.com/hg552/eSIM-Matrix/tree/429bea2d34e6bb57d4db66534f3524d9eaef37e8)，应用两个补丁，测试告警和命令，再检查 APK 的签名、包名、网关服务和 Rust 原生库。
+这个私有仓库用于在 GitHub Actions 上编译 ARM64 共存版。工作流拉取 [hg552/eSIM-Matrix 的固定版本](https://github.com/hg552/eSIM-Matrix/tree/429bea2d34e6bb57d4db66534f3524d9eaef37e8)，应用补丁，测试 Wi-Fi 通话界面、告警和命令，再检查 APK 的签名、包名、版本号、网关服务和 Rust 原生库。
+
+### 1.4.7-tg2（148）
+
+可以直接更新上一版 eSIM-Matrix TG（147）。请保留现有安装和数据。此版本在没有系统 Wi-Fi 通话插件的网关引擎中省略该控制卡片，避免把页面加载误报成订阅表写入失败。无需为此授予 root 权限，不改变手机的 Wi-Fi 通话设置。
 
 进入 **Actions → Build eSIM-Matrix TG → Run workflow**，选择 `main`。成功后从本次运行的 **Artifacts** 下载 `eSIM-Matrix-TG-arm64`，解压后安装 APK。产物保留 14 天，不发布 Release。编译不需要 Telegram 凭据。
 
@@ -21,4 +25,4 @@
 | `/battery 25` | 设为低于 25% 时提醒，允许 1 至 100 的整数 |
 | `/battery reset` | 恢复默认 30% |
 
-若升级上游，请同时核对工作流中的固定提交和两个补丁。共存版不使用官方 APK 的更新频道。
+若升级上游，请同时核对工作流中的固定提交和补丁。共存版不使用官方 APK 的更新频道。

@@ -40,7 +40,7 @@ jobs:
           git fetch --no-tags --depth 1 https://github.com/hg552/eSIM-Matrix.git "$MATRIX_REV"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$MATRIX_REV"
-          git apply --index --whitespace=error ../telegram-battery.patch ../coexist.patch
+          git apply --index --whitespace=error ../telegram-battery.patch ../coexist.patch ../wifi-calling-ui.patch
           git diff --cached --stat
           test -s android/app/community.jks
           chmod +x android/gradlew rust_builder/cargokit/run_build_tool.sh
@@ -73,11 +73,13 @@ jobs:
           "$RUNNER_TEMP/flutter/bin/flutter" config --jdk-dir "$JAVA_HOME"
           "$RUNNER_TEMP/flutter/bin/flutter" --version
 
-      - name: Test the alarm rules and Telegram commands
+      - name: Test Wi-Fi Calling UI, alarm rules and Telegram commands
         working-directory: source
         run: |
           flutter pub get --enforce-lockfile
           flutter test --no-pub --reporter expanded --concurrency=2 \
+            test/widgets/vowifi_control_card_test.dart \
+            test/services/vowifi_platform_service_test.dart \
             test/services/device_health_alerts_test.dart \
             test/services/remote_gateway_service_test.dart \
             test/services/remote_gateway_dashboard_test.dart
@@ -87,6 +89,7 @@ jobs:
         run: |
           flutter build apk --release --no-pub --no-tree-shake-icons \
             --flavor m --target-platform android-arm64 \
+            --build-name=1.4.7-tg2 --build-number=148 \
             --dart-define=APP_VARIANT=multi \
             --dart-define=APP_UPDATE_CHANNEL=matrix-battery \
             '--dart-define=APP_DISPLAY_NAME=eSIM-Matrix TG'
@@ -99,7 +102,7 @@ jobs:
           "$tools/apksigner" verify --verbose --print-certs "$apk" | tee output/signer.txt
           grep -Fiq 'certificate SHA-256 digest: 4139278aacce8338c03dc9a6b0172c1880e0a4949ff3e05292c2e781765026fa' output/signer.txt
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
-          grep -F "package: name='$APK_ID'" "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='$APK_ID' versionCode='148' versionName='1.4.7-tg2'" "$RUNNER_TEMP/badging.txt"
           "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/manifest.txt"
           grep -F 'RemoteGatewayForegroundService' "$RUNNER_TEMP/manifest.txt"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/entries.txt"
