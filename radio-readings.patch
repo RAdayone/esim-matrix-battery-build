@@ -1,0 +1,1078 @@
+diff --git a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusFallback.kt b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusFallback.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c9a94bd0a1bd22251bbaf6f9366fb1acf9f0958
+--- /dev/null
++++ b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusFallback.kt
+@@ -0,0 +1,105 @@
++package io.github.hg552.esimmatrix
++
++import android.annotation.SuppressLint
++import android.os.Build
++import android.telephony.SubscriptionInfo
++import android.telephony.SubscriptionManager
++import android.telephony.TelephonyManager
++import androidx.annotation.RequiresApi
++
++internal fun simStateName(state: Int): String =
++    when (state) {
++        TelephonyManager.SIM_STATE_UNKNOWN -> "UNKNOWN"
++        TelephonyManager.SIM_STATE_ABSENT -> "ABSENT"
++        TelephonyManager.SIM_STATE_PIN_REQUIRED -> "PIN_REQUIRED"
++        TelephonyManager.SIM_STATE_PUK_REQUIRED -> "PUK_REQUIRED"
++        TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "NETWORK_LOCKED"
++        TelephonyManager.SIM_STATE_READY -> "READY"
++        TelephonyManager.SIM_STATE_NOT_READY -> "NOT_READY"
++        TelephonyManager.SIM_STATE_PERM_DISABLED -> "PERM_DISABLED"
++        TelephonyManager.SIM_STATE_CARD_IO_ERROR -> "CARD_IO_ERROR"
++        TelephonyManager.SIM_STATE_CARD_RESTRICTED -> "CARD_RESTRICTED"
++        else -> "STATE_$state"
++    }
++
++internal data class NetworkStatusSource(
++    val subscriptionId: Int,
++    val slotIndex: Int,
++    val displayName: String? = null,
++    val carrierName: String? = null,
++) {
++    constructor(info: SubscriptionInfo) : this(
++        info.subscriptionId,
++        info.simSlotIndex,
++        info.displayName?.toString()?.takeIf(String::isNotBlank),
++        info.carrierName?.toString()?.takeIf(String::isNotBlank),
++    )
++}
++
++/** Only used for display when Android's visible subscription list is empty. */
++@RequiresApi(Build.VERSION_CODES.Q)
++internal class NetworkStatusFallback(
++    private val manager: SubscriptionManager,
++    private val phone: TelephonyManager,
++) {
++    @Suppress("DEPRECATION")
++    private val slotCount = runCatching {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) phone.activeModemCount else phone.phoneCount
++    }.getOrNull()?.takeIf { it > 0 }
++        ?: runCatching { manager.activeSubscriptionInfoCountMax }.getOrDefault(0).coerceAtLeast(0)
++
++    val slotStates = List(slotCount) { slot ->
++        simStateName(runCatching { phone.getSimState(slot) }.getOrDefault(TelephonyManager.SIM_STATE_UNKNOWN))
++    }
++
++    @SuppressLint("MissingPermission")
++    @Suppress("DEPRECATION")
++    fun sources(): List<NetworkStatusSource> {
++        val bySlot = linkedMapOf<Int, NetworkStatusSource>()
++        for (slot in slotStates.indices) {
++            if (slotStates[slot] == "ABSENT") continue
++            val info = runCatching { manager.getActiveSubscriptionInfoForSimSlotIndex(slot) }.getOrNull()
++            if (info != null && info.simSlotIndex == slot &&
++                SubscriptionManager.isUsableSubscriptionId(info.subscriptionId)
++            ) {
++                bySlot[slot] = NetworkStatusSource(info)
++                continue
++            }
++            // Some Android 10 ROMs return no SubscriptionInfo but still expose the
++            // active mapping. A slot index is never a substitute for a subscription ID.
++            val ids = runCatching { manager.getSubscriptionIds(slot) }.getOrNull() ?: continue
++            for (id in ids) {
++                val source = activeSource(id, slot) ?: continue
++                bySlot[slot] = source
++                break
++            }
++        }
++        if (bySlot.isEmpty()) {
++            val defaults = listOfNotNull(
++                runCatching { SubscriptionManager.getDefaultSubscriptionId() }.getOrNull(),
++                runCatching { SubscriptionManager.getDefaultVoiceSubscriptionId() }.getOrNull(),
++                runCatching { SubscriptionManager.getDefaultSmsSubscriptionId() }.getOrNull(),
++                runCatching { SubscriptionManager.getDefaultDataSubscriptionId() }.getOrNull(),
++            )
++            for (id in defaults.distinct()) {
++                val source = activeSource(id, null) ?: continue
++                bySlot.putIfAbsent(source.slotIndex, source)
++            }
++        }
++        return bySlot.values.distinctBy { it.subscriptionId }
++    }
++
++    @SuppressLint("MissingPermission")
++    private fun activeSource(id: Int, expectedSlot: Int?): NetworkStatusSource? {
++        if (!SubscriptionManager.isUsableSubscriptionId(id)) return null
++        val info = runCatching { manager.getActiveSubscriptionInfo(id) }.getOrNull()
++        if (info != null && info.subscriptionId != id) return null
++        val slot = info?.simSlotIndex ?: runCatching { SubscriptionManager.getSlotIndex(id) }.getOrNull()
++            ?: return null
++        if (slot < 0 || (expectedSlot != null && slot != expectedSlot)) return null
++        if (slotStates.isNotEmpty() && (slot !in slotStates.indices || slotStates[slot] == "ABSENT")) return null
++        if (info != null) return NetworkStatusSource(info)
++        if (!runCatching { manager.isActiveSubscriptionId(id) }.getOrDefault(false)) return null
++        return NetworkStatusSource(id, slot)
++    }
++}
+diff --git a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusPlugin.kt b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusPlugin.kt
+index de91f9ac9404f95a4f9a63b2f923dbab8e4774f5..ccc842d8dc0e2023c4bf811b45d3d77e8efafbe3 100644
+--- a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusPlugin.kt
++++ b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/NetworkStatusPlugin.kt
+@@ -98,6 +98,8 @@ class NetworkStatusPlugin :
+     private var subscriptionsListener: SubscriptionManager.OnSubscriptionsChangedListener? = null
+     private var simStateReceiver: BroadcastReceiver? = null
+     private var currentError: String? = null
++    private var readOnlyRadio = false
++    private var slotStates: List<String> = emptyList()
+     // Each subscription retains its own listener and its matching unregister action.
+     private val registrations = linkedMapOf<Int, () -> Unit>()
+     private val snapshots = linkedMapOf<Int, SubscriptionSnapshot>()
+@@ -237,7 +239,7 @@ class NetworkStatusPlugin :
+         if (subscriptionsListener == null) {
+             val listener = object : SubscriptionManager.OnSubscriptionsChangedListener() {
+                 override fun onSubscriptionsChanged() {
+-                    refreshSubscriptions()
++                    onSimChanged()
+                 }
+             }
+             subscriptionsListener = listener
+@@ -262,7 +264,7 @@ class NetworkStatusPlugin :
+         if (simStateReceiver == null) {
+             val receiver = object : BroadcastReceiver() {
+                 override fun onReceive(ctx: Context?, intent: Intent?) {
+-                    refreshSubscriptions()
++                    onSimChanged()
+                 }
+             }
+             simStateReceiver = receiver
+@@ -276,6 +278,16 @@ class NetworkStatusPlugin :
+         refreshSubscriptions()
+     }
+ 
++    private fun onSimChanged() {
++        // A new default may be a different phone line. Discard its old readings
++        // on a SIM change, but retain callback-only values across manual refreshes.
++        if (readOnlyRadio) {
++            removeRegistration(SubscriptionManager.INVALID_SUBSCRIPTION_ID)
++            snapshots.remove(SubscriptionManager.INVALID_SUBSCRIPTION_ID)
++        }
++        refreshSubscriptions()
++    }
++
+     @SuppressLint("MissingPermission")
+     private fun refreshSubscriptions(): String? {
+         val context = appContext ?: run {
+@@ -312,14 +324,41 @@ class NetworkStatusPlugin :
+             return "telephony_unavailable"
+         }
+ 
+-        val activeIds = activeSubscriptions.mapTo(mutableSetOf()) { it.subscriptionId }
++        // The gateway uses subscriptions for automatic actions. Keep all secondary
++        // observations separate, including those that have a real subscription ID.
++        val useFallback = activeSubscriptions.isEmpty()
++        if (readOnlyRadio != useFallback) {
++            clearRadioListeners()
++            readOnlyRadio = useFallback
++        }
++        val sources = if (useFallback) {
++            val fallback = NetworkStatusFallback(manager, telephonyManager)
++            slotStates = fallback.slotStates
++            fallback.sources().ifEmpty {
++                // The unscoped manager describes the system default. Do not
++                // associate it with SIM 1, SIM 2 or the selected card reader.
++                if (slotStates.isNotEmpty() && slotStates.all { it == "ABSENT" }) {
++                    emptyList()
++                } else {
++                    listOf(NetworkStatusSource(SubscriptionManager.INVALID_SUBSCRIPTION_ID, -1))
++                }
++            }
++        } else {
++            activeSubscriptions.map(::NetworkStatusSource)
++        }
++        val activeIds = sources.mapTo(mutableSetOf()) { it.subscriptionId }
+         (registrations.keys - activeIds).toList().forEach(::removeRegistration)
+         (snapshots.keys - activeIds).toList().forEach(snapshots::remove)
+ 
+-        activeSubscriptions.forEach { info ->
++        sources.forEach { info ->
+             val subscriptionId = info.subscriptionId
+-            val existing = snapshots[subscriptionId]
+-            val subManager = runCatching { telephonyManager.createForSubscriptionId(subscriptionId) }.getOrNull()
++            val unscoped = useFallback && subscriptionId == SubscriptionManager.INVALID_SUBSCRIPTION_ID
++            val existing = snapshots[subscriptionId]?.takeIf { it.slotIndex == info.slotIndex }
++            val subManager = if (unscoped) {
++                telephonyManager
++            } else {
++                runCatching { telephonyManager.createForSubscriptionId(subscriptionId) }.getOrNull()
++            }
+             val liveService = subManager?.let {
+                 runCatching { it.serviceState }.getOrNull()?.let(::extractServiceState)
+             }
+@@ -332,7 +371,7 @@ class NetworkStatusPlugin :
+             val tmOperator = subManager?.let {
+                 runCatching { it.networkOperatorName?.takeIf { name -> !isPlaceholderCarrierName(name) } }.getOrNull()
+             }
+-            val rawSubCarrier = info.carrierName?.toString()?.takeIf(String::isNotBlank)
++            val rawSubCarrier = info.carrierName
+             val validCarrier = liveService?.third
+                 ?: tmOperator
+                 ?: rawSubCarrier?.takeIf { !isPlaceholderCarrierName(it) }
+@@ -354,8 +393,8 @@ class NetworkStatusPlugin :
+             val resolvedCarrier = validCarrier ?: rawSubCarrier ?: existing?.carrierName
+             snapshots[subscriptionId] = SubscriptionSnapshot(
+                 subscriptionId = subscriptionId,
+-                slotIndex = info.simSlotIndex,
+-                displayName = info.displayName?.toString()?.takeIf(String::isNotBlank) ?: existing?.displayName,
++                slotIndex = info.slotIndex,
++                displayName = info.displayName ?: existing?.displayName,
+                 carrierName = resolvedCarrier,
+                 serviceState = effectiveServiceState,
+                 roaming = effectiveRoaming,
+@@ -363,12 +402,10 @@ class NetworkStatusPlugin :
+                 signalLevel = liveSignal?.second ?: existing?.signalLevel,
+                 error = null,
+             )
+-            if (subscriptionId !in registrations) {
+-                if (subManager != null) {
+-                    registerCallback(subManager, subscriptionId)
+-                } else {
+-                    updateSnapshot(subscriptionId) { it.copy(error = "telephony_unavailable") }
+-                }
++            if (subscriptionId !in registrations && subManager != null) {
++                registerCallback(subManager, subscriptionId)
++            } else if (subManager == null && !useFallback) {
++                updateSnapshot(subscriptionId) { it.copy(error = "telephony_unavailable") }
+             }
+         }
+ 
+@@ -378,7 +415,10 @@ class NetworkStatusPlugin :
+     }
+ 
+     private inner class SubscriptionUpdates(private val subscriptionId: Int) {
++        private val readOnly = readOnlyRadio
++
+         fun serviceChanged(value: ServiceState) {
++            if (readOnly != readOnlyRadio) return
+             val (state, roaming, carrier) = extractServiceState(value)
+             updateSnapshot(subscriptionId) {
+                 it.copy(
+@@ -392,6 +432,7 @@ class NetworkStatusPlugin :
+ 
+         @RequiresApi(Build.VERSION_CODES.Q)
+         fun signalChanged(value: SignalStrength) {
++            if (readOnly != readOnlyRadio) return
+             val (dbm, level) = extractSignalStrength(value)
+             updateSnapshot(subscriptionId) {
+                 it.copy(signalDbm = dbm, signalLevel = level, error = null)
+@@ -409,9 +450,9 @@ class NetworkStatusPlugin :
+                 registerPhoneStateListener(manager, executor, updates)
+             }
+         } catch (_: SecurityException) {
+-            updateSnapshot(subscriptionId) { it.copy(error = "permission_required") }
++            if (!readOnlyRadio) updateSnapshot(subscriptionId) { it.copy(error = "permission_required") }
+         } catch (_: RuntimeException) {
+-            updateSnapshot(subscriptionId) { it.copy(error = "telephony_unavailable") }
++            if (!readOnlyRadio) updateSnapshot(subscriptionId) { it.copy(error = "telephony_unavailable") }
+         }
+     }
+ 
+@@ -472,12 +513,19 @@ class NetworkStatusPlugin :
+         simStateReceiver = null
+         subscriptionsListener = null
+         subscriptionManager = null
++        clearRadioListeners()
++        currentError = null
++    }
++
++    private fun clearRadioListeners() {
+         registrations.keys.toList().forEach(::removeRegistration)
+         snapshots.clear()
+-        currentError = null
++        readOnlyRadio = false
++        slotStates = emptyList()
+     }
+ 
+     private fun publishError(error: String) {
++        clearRadioListeners()
+         currentError = error
+         publish()
+     }
+@@ -487,12 +535,19 @@ class NetworkStatusPlugin :
+     }
+ 
+     /** The payload both the event stream and the method calls hand over. */
+-    private fun snapshotMap(): Map<String, Any?> = mapOf(
+-        "error" to currentError,
+-        "subscriptions" to snapshots.values
++    private fun snapshotMap(): Map<String, Any?> {
++        val rows = snapshots.values
++            .filter { !readOnlyRadio || it.carrierName != null || it.serviceState != null ||
++                it.signalDbm != null || it.signalLevel != null }
+             .sortedWith(compareBy<SubscriptionSnapshot> { it.slotIndex }.thenBy { it.subscriptionId })
+-            .map(SubscriptionSnapshot::toMap),
+-    )
++            .map(SubscriptionSnapshot::toMap)
++        return mapOf(
++            "error" to currentError,
++            "subscriptions" to if (readOnlyRadio) emptyList() else rows,
++            "radioReadings" to if (readOnlyRadio) rows else emptyList(),
++            "slotStates" to slotStates,
++        )
++    }
+ 
+     private data class SubscriptionSnapshot(
+         val subscriptionId: Int,
+diff --git a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/OmapiPlugin.kt b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/OmapiPlugin.kt
+index 943946acd68a8e99ce4c2e960e702bc8949b6a7c..6a741a2b188db2919cbef37cf17aab259dcd98f1 100644
+--- a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/OmapiPlugin.kt
++++ b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/OmapiPlugin.kt
+@@ -484,21 +484,6 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
+                 null
+             }
+ 
+-    private fun simStateName(state: Int): String =
+-            when (state) {
+-                TelephonyManager.SIM_STATE_UNKNOWN -> "UNKNOWN"
+-                TelephonyManager.SIM_STATE_ABSENT -> "ABSENT"
+-                TelephonyManager.SIM_STATE_PIN_REQUIRED -> "PIN_REQUIRED"
+-                TelephonyManager.SIM_STATE_PUK_REQUIRED -> "PUK_REQUIRED"
+-                TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "NETWORK_LOCKED"
+-                TelephonyManager.SIM_STATE_READY -> "READY"
+-                TelephonyManager.SIM_STATE_NOT_READY -> "NOT_READY"
+-                TelephonyManager.SIM_STATE_PERM_DISABLED -> "PERM_DISABLED"
+-                TelephonyManager.SIM_STATE_CARD_IO_ERROR -> "CARD_IO_ERROR"
+-                TelephonyManager.SIM_STATE_CARD_RESTRICTED -> "CARD_RESTRICTED"
+-                else -> "STATE_$state"
+-            }
+-
+     private fun guarded(block: () -> Map<String, Any?>): Map<String, Any?> =
+             try {
+                 block()
+diff --git a/l10n/app_en.arb b/l10n/app_en.arb
+index 272bdd6d4ba7d9389cbfd5f3d6da7fda5c9db04d..d4c5747288ac7def95de763a2316011a6a2977c0 100644
+--- a/l10n/app_en.arb
++++ b/l10n/app_en.arb
+@@ -8,7 +8,9 @@
+   "networkStatusPermissionRequired": "Phone-state permission required",
+   "networkStatusPermissionMessage": "Grant phone-state permission to read active Android subscriptions and their registration and signal status. This view does not read SMS or profile contents.",
+   "networkStatusGrantPermission": "Grant phone-state permission",
+-  "networkStatusNoSubscriptions": "Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.",
++  "networkStatusNoSubscriptions": "No network status is available. Check the phone permission and whether Android detects your SIM.",
++  "networkStatusReadOnly": "Android did not return a subscription list. The network status below is read-only.",
++  "networkStatusDefaultNetwork": "System default network",
+   "networkStatusUnavailable": "Android could not provide subscription status on this device.",
+   "networkStatusUnsupported": "Live status requires Android 10 or later and telephony subscription support.",
+   "networkStatusSubscription": "Subscription",
+diff --git a/l10n/app_zh.arb b/l10n/app_zh.arb
+index ce716407d314ecb0b7ac11b6d27ec9375ea2e2b8..e05b7b24409fe698ad5ee3d3edacc0fabfba5d21 100644
+--- a/l10n/app_zh.arb
++++ b/l10n/app_zh.arb
+@@ -8,7 +8,9 @@
+   "networkStatusPermissionRequired": "需要电话状态权限",
+   "networkStatusPermissionMessage": "授予电话状态权限后，应用才能读取 Android 活动订阅、网络注册及信号状态。本页不读取短信或配置文件内容。",
+   "networkStatusGrantPermission": "授予电话状态权限",
+-  "networkStatusNoSubscriptions": "Android 未报告活动订阅。仅通过 OMAPI 暴露的可插拔 eUICC 可能不会显示在这里。",
++  "networkStatusNoSubscriptions": "暂时无法读取网络状态。请确认已授予电话权限，并在系统设置中检查是否识别到 SIM 卡。",
++  "networkStatusReadOnly": "系统未返回订阅列表，以下为只读网络状态。",
++  "networkStatusDefaultNetwork": "系统默认网络",
+   "networkStatusUnavailable": "Android 无法在此设备上提供订阅状态。",
+   "networkStatusUnsupported": "实时状态需要 Android 10 或更高版本及可用的电话订阅服务。",
+   "networkStatusSubscription": "订阅",
+diff --git a/lib/l10n/app_localizations.dart b/lib/l10n/app_localizations.dart
+index 701b325583ee18a9f4c18ef0c09de5aacb32a8e5..0bb2959aff5d726dde3aac53151c59a38d3b4923 100644
+--- a/lib/l10n/app_localizations.dart
++++ b/lib/l10n/app_localizations.dart
+@@ -170,9 +170,21 @@ abstract class AppLocalizations {
+   /// No description provided for @networkStatusNoSubscriptions.
+   ///
+   /// In en, this message translates to:
+-  /// **'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.'**
++  /// **'No network status is available. Check the phone permission and whether Android detects your SIM.'**
+   String get networkStatusNoSubscriptions;
+ 
++  /// No description provided for @networkStatusReadOnly.
++  ///
++  /// In en, this message translates to:
++  /// **'Android did not return a subscription list. The network status below is read-only.'**
++  String get networkStatusReadOnly;
++
++  /// No description provided for @networkStatusDefaultNetwork.
++  ///
++  /// In en, this message translates to:
++  /// **'System default network'**
++  String get networkStatusDefaultNetwork;
++
+   /// No description provided for @networkStatusUnavailable.
+   ///
+   /// In en, this message translates to:
+diff --git a/lib/l10n/app_localizations_de.dart b/lib/l10n/app_localizations_de.dart
+index ee3c022ef528063965e2a79e4694880cf675e85d..a557b46547a95b7c3f508cde3406380ea87e595f 100644
+--- a/lib/l10n/app_localizations_de.dart
++++ b/lib/l10n/app_localizations_de.dart
+@@ -42,7 +42,14 @@ class AppLocalizationsDe extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.';
++      'No network status is available. Check the phone permission and whether Android detects your SIM.';
++
++  @override
++  String get networkStatusReadOnly =>
++      'Android did not return a subscription list. The network status below is read-only.';
++
++  @override
++  String get networkStatusDefaultNetwork => 'System default network';
+ 
+   @override
+   String get networkStatusUnavailable =>
+diff --git a/lib/l10n/app_localizations_en.dart b/lib/l10n/app_localizations_en.dart
+index 9b4d954c40b881025d9e2ef9792d15a84acdfe55..6f5f31545fd7e65087e9cf8c9a173f704f5efc66 100644
+--- a/lib/l10n/app_localizations_en.dart
++++ b/lib/l10n/app_localizations_en.dart
+@@ -42,7 +42,14 @@ class AppLocalizationsEn extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.';
++      'No network status is available. Check the phone permission and whether Android detects your SIM.';
++
++  @override
++  String get networkStatusReadOnly =>
++      'Android did not return a subscription list. The network status below is read-only.';
++
++  @override
++  String get networkStatusDefaultNetwork => 'System default network';
+ 
+   @override
+   String get networkStatusUnavailable =>
+diff --git a/lib/l10n/app_localizations_es.dart b/lib/l10n/app_localizations_es.dart
+index cff5e95d02fe14522d51bf88157ed3bfc3f11868..a5e06afe66861f8e350a049b7296f00a79e06df1 100644
+--- a/lib/l10n/app_localizations_es.dart
++++ b/lib/l10n/app_localizations_es.dart
+@@ -42,7 +42,14 @@ class AppLocalizationsEs extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.';
++      'No network status is available. Check the phone permission and whether Android detects your SIM.';
++
++  @override
++  String get networkStatusReadOnly =>
++      'Android did not return a subscription list. The network status below is read-only.';
++
++  @override
++  String get networkStatusDefaultNetwork => 'System default network';
+ 
+   @override
+   String get networkStatusUnavailable =>
+diff --git a/lib/l10n/app_localizations_fr.dart b/lib/l10n/app_localizations_fr.dart
+index 0d3df93e403900ff10f6695e2d299d631cac6ec1..afe4cbe2d4c10cf4209a9fb849d9852dbfd5ea6d 100644
+--- a/lib/l10n/app_localizations_fr.dart
++++ b/lib/l10n/app_localizations_fr.dart
+@@ -42,7 +42,14 @@ class AppLocalizationsFr extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.';
++      'No network status is available. Check the phone permission and whether Android detects your SIM.';
++
++  @override
++  String get networkStatusReadOnly =>
++      'Android did not return a subscription list. The network status below is read-only.';
++
++  @override
++  String get networkStatusDefaultNetwork => 'System default network';
+ 
+   @override
+   String get networkStatusUnavailable =>
+diff --git a/lib/l10n/app_localizations_it.dart b/lib/l10n/app_localizations_it.dart
+index edbfdab5c89f7dbafdececeb8556a30d2fc22774..5a3ebb2df02086d947c38bd918497e9df08eee2c 100644
+--- a/lib/l10n/app_localizations_it.dart
++++ b/lib/l10n/app_localizations_it.dart
+@@ -42,7 +42,14 @@ class AppLocalizationsIt extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.';
++      'No network status is available. Check the phone permission and whether Android detects your SIM.';
++
++  @override
++  String get networkStatusReadOnly =>
++      'Android did not return a subscription list. The network status below is read-only.';
++
++  @override
++  String get networkStatusDefaultNetwork => 'System default network';
+ 
+   @override
+   String get networkStatusUnavailable =>
+diff --git a/lib/l10n/app_localizations_ja.dart b/lib/l10n/app_localizations_ja.dart
+index ed89f07bd02095fcecc73babf66260db6fff06d4..a663bcc479e6ee4c3683e81f69a216298e65d357 100644
+--- a/lib/l10n/app_localizations_ja.dart
++++ b/lib/l10n/app_localizations_ja.dart
+@@ -42,7 +42,14 @@ class AppLocalizationsJa extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.';
++      'No network status is available. Check the phone permission and whether Android detects your SIM.';
++
++  @override
++  String get networkStatusReadOnly =>
++      'Android did not return a subscription list. The network status below is read-only.';
++
++  @override
++  String get networkStatusDefaultNetwork => 'System default network';
+ 
+   @override
+   String get networkStatusUnavailable =>
+diff --git a/lib/l10n/app_localizations_ko.dart b/lib/l10n/app_localizations_ko.dart
+index 15883ee58ed6e50748b4601221d8111559e2df94..28a113760ea7d4ce4656a283a98cf551f678e1d2 100644
+--- a/lib/l10n/app_localizations_ko.dart
++++ b/lib/l10n/app_localizations_ko.dart
+@@ -42,7 +42,14 @@ class AppLocalizationsKo extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.';
++      'No network status is available. Check the phone permission and whether Android detects your SIM.';
++
++  @override
++  String get networkStatusReadOnly =>
++      'Android did not return a subscription list. The network status below is read-only.';
++
++  @override
++  String get networkStatusDefaultNetwork => 'System default network';
+ 
+   @override
+   String get networkStatusUnavailable =>
+diff --git a/lib/l10n/app_localizations_ru.dart b/lib/l10n/app_localizations_ru.dart
+index db1cbda09dd3be70678ca5d6bf59e333ad592725..b0dc37c22c241a7ed0ef171a40b31730cde44f54 100644
+--- a/lib/l10n/app_localizations_ru.dart
++++ b/lib/l10n/app_localizations_ru.dart
+@@ -42,7 +42,14 @@ class AppLocalizationsRu extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android reports no active subscriptions. A removable eUICC exposed only through OMAPI may not appear here.';
++      'No network status is available. Check the phone permission and whether Android detects your SIM.';
++
++  @override
++  String get networkStatusReadOnly =>
++      'Android did not return a subscription list. The network status below is read-only.';
++
++  @override
++  String get networkStatusDefaultNetwork => 'System default network';
+ 
+   @override
+   String get networkStatusUnavailable =>
+diff --git a/lib/l10n/app_localizations_zh.dart b/lib/l10n/app_localizations_zh.dart
+index c9de107e4fcf145507c8446b473c57522f0e03ca..16bdf593a029051d4420fdf6a8ec9868e6ce96bd 100644
+--- a/lib/l10n/app_localizations_zh.dart
++++ b/lib/l10n/app_localizations_zh.dart
+@@ -40,7 +40,13 @@ class AppLocalizationsZh extends AppLocalizations {
+ 
+   @override
+   String get networkStatusNoSubscriptions =>
+-      'Android 未报告活动订阅。仅通过 OMAPI 暴露的可插拔 eUICC 可能不会显示在这里。';
++      '暂时无法读取网络状态。请确认已授予电话权限，并在系统设置中检查是否识别到 SIM 卡。';
++
++  @override
++  String get networkStatusReadOnly => '系统未返回订阅列表，以下为只读网络状态。';
++
++  @override
++  String get networkStatusDefaultNetwork => '系统默认网络';
+ 
+   @override
+   String get networkStatusUnavailable => 'Android 无法在此设备上提供订阅状态。';
+diff --git a/lib/pages/network_status_page.dart b/lib/pages/network_status_page.dart
+index bb06f4afab78e429d2b66c894fe99c0264ab6857..ec3753e5ff0fb24e593d2c1da9482ee0be1b08cb 100644
+--- a/lib/pages/network_status_page.dart
++++ b/lib/pages/network_status_page.dart
+@@ -29,7 +29,11 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+     with WidgetsBindingObserver {
+   final NetworkStatusService _service = const NetworkStatusService();
+   StreamSubscription<NetworkStatusUpdate>? _updates;
+-  List<NetworkStatusSubscription> _subscriptions = const [];
++  static const _emptyStatus = NetworkStatusUpdate(
++    subscriptions: [],
++    error: null,
++  );
++  NetworkStatusUpdate _status = _emptyStatus;
+   bool _checkingAvailability = true;
+   bool _checkingPermission = false;
+   bool _supported = false;
+@@ -92,7 +96,7 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+         _permissionPermanentlyDenied = permanentlyDenied;
+         _checkingPermission = false;
+         if (!granted) {
+-          _subscriptions = const [];
++          _status = _emptyStatus;
+           _error = null;
+           _loadingStatus = false;
+         }
+@@ -164,7 +168,7 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+   void _handleUpdate(NetworkStatusUpdate update) {
+     if (!mounted) return;
+     setState(() {
+-      _subscriptions = update.subscriptions;
++      _status = update;
+       _error = update.error;
+       _loadingStatus = false;
+     });
+@@ -276,18 +280,21 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+ 
+   Widget _buildSubscriptionCard(
+     AppLocalizations l10n,
+-    NetworkStatusSubscription subscription,
+-  ) {
++    NetworkStatusSubscription subscription, {
++    bool readOnly = false,
++  }) {
+     final displayName = subscription.displayName?.trim();
+     final carrierName = subscription.carrierName?.trim();
+-    final title = displayName != null && displayName.isNotEmpty
++    final slot = subscription.slotIndex >= 0
++        ? l10n.networkStatusSlot(subscription.slotIndex + 1)
++        : null;
++    final title = readOnly
++        ? (slot ?? l10n.networkStatusDefaultNetwork)
++        : displayName != null && displayName.isNotEmpty
+         ? displayName
+         : carrierName != null && carrierName.isNotEmpty
+         ? carrierName
+         : l10n.networkStatusSubscription;
+-    final slot = subscription.slotIndex >= 0
+-        ? l10n.networkStatusSlot(subscription.slotIndex + 1)
+-        : l10n.unknown;
+     final signalParts = <String>[];
+     if (subscription.signalDbm != null) {
+       signalParts.add('${subscription.signalDbm} dBm');
+@@ -316,7 +323,11 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+                         title,
+                         style: Theme.of(context).textTheme.titleMedium,
+                       ),
+-                      Text(slot, style: Theme.of(context).textTheme.bodySmall),
++                      if (!readOnly)
++                        Text(
++                          slot ?? l10n.unknown,
++                          style: Theme.of(context).textTheme.bodySmall,
++                        ),
+                     ],
+                   ),
+                 ),
+@@ -399,16 +410,36 @@ class _NetworkStatusPageState extends State<NetworkStatusPage>
+               _buildPermissionCard(l10n)
+             else if (_error != null)
+               _buildMessageCard(_errorMessage(l10n, _error))
+-            else if (_loadingStatus && _subscriptions.isEmpty)
++            else if (_loadingStatus &&
++                _status.subscriptions.isEmpty &&
++                _status.radioReadings.isEmpty)
+               _buildMessageCard(l10n.networkStatusWaiting)
+-            else if (_subscriptions.isEmpty)
+-              _buildMessageCard(l10n.networkStatusNoSubscriptions)
+-            else ...[
+-              for (final subscription in _subscriptions)
++            else if (_status.subscriptions.isNotEmpty) ...[
++              for (final subscription in _status.subscriptions)
+                 _buildSubscriptionCard(l10n, subscription),
++              if (widget.controller != null)
++                VowifiControlCard(controller: widget.controller!),
++            ] else ...[
++              _buildMessageCard(
++                _status.radioReadings.isEmpty
++                    ? l10n.networkStatusNoSubscriptions
++                    : l10n.networkStatusReadOnly,
++              ),
++              for (final reading in _status.radioReadings)
++                _buildSubscriptionCard(l10n, reading, readOnly: true),
++              if (_status.slotStates.isNotEmpty)
++                Wrap(
++                  spacing: 16,
++                  runSpacing: 4,
++                  children: [
++                    for (final (index, state) in _status.slotStates.indexed)
++                      Text(
++                        'SIM ${index + 1} · $state',
++                        style: Theme.of(context).textTheme.bodySmall,
++                      ),
++                  ],
++                ),
+             ],
+-            if (widget.controller != null)
+-              VowifiControlCard(controller: widget.controller!),
+             if (_supported && _permissionGranted) ...[
+               const SizedBox(height: 8),
+               Padding(
+diff --git a/lib/services/network_status_service.dart b/lib/services/network_status_service.dart
+index dae8df159ab3512cb9ef2a63d12d98d25e7b4fd1..61508c31bdb7ae8f54b22d77561833f45dc21728 100644
+--- a/lib/services/network_status_service.dart
++++ b/lib/services/network_status_service.dart
+@@ -65,7 +65,24 @@ class NetworkStatusSubscription {
+ }
+ 
+ class NetworkStatusUpdate {
+-  const NetworkStatusUpdate({required this.subscriptions, required this.error});
++  const NetworkStatusUpdate({
++    required this.subscriptions,
++    required this.error,
++    this.radioReadings = const [],
++    this.slotStates = const [],
++  });
++
++  static List<NetworkStatusSubscription> _decodeReadings(Object? values) {
++    if (values is! List) return const [];
++    return values
++        .whereType<Map>()
++        .map(
++          (entry) => NetworkStatusSubscription.fromPlatform(
++            Map<Object?, Object?>.from(entry),
++          ),
++        )
++        .toList(growable: false);
++  }
+ 
+   factory NetworkStatusUpdate.fromPlatform(Object? value) {
+     if (value is! Map) {
+@@ -76,27 +93,31 @@ class NetworkStatusUpdate {
+     }
+ 
+     final map = Map<Object?, Object?>.from(value);
+-    final rawSubscriptions = map['subscriptions'];
+-    final subscriptions = rawSubscriptions is List
+-        ? rawSubscriptions
+-              .whereType<Map>()
+-              .map(
+-                (entry) => NetworkStatusSubscription.fromPlatform(
+-                  Map<Object?, Object?>.from(entry),
+-                ),
+-              )
+-              .toList(growable: false)
+-        : const <NetworkStatusSubscription>[];
++    final subscriptions = _decodeReadings(map['subscriptions']);
+     final error = map['error'];
++    final readOnly = subscriptions.isEmpty && error == null;
++    final states = map['slotStates'];
+ 
+     return NetworkStatusUpdate(
+       subscriptions: subscriptions,
+       error: error is String ? error : null,
++      radioReadings: readOnly ? _decodeReadings(map['radioReadings']) : const [],
++      slotStates: readOnly && states is List
++          ? [
++              // Keep the slot indices stable if an individual value is missing.
++              for (final state in states)
++                state is String && state.isNotEmpty ? state : 'UNKNOWN',
++            ]
++          : const [],
+     );
+   }
+ 
+   final List<NetworkStatusSubscription> subscriptions;
+   final String? error;
++
++  /// Read-only observations. They cannot identify a subscription for actions.
++  final List<NetworkStatusSubscription> radioReadings;
++  final List<String> slotStates;
+ }
+ 
+ class NetworkStatusService {
+diff --git a/lib/services/remote_gateway_service.dart b/lib/services/remote_gateway_service.dart
+index 0742e1ab196924b830e9583a39fa2735ca144662..18b79fadf03f10f5e80d2dace03560a2d7c73fe7 100644
+--- a/lib/services/remote_gateway_service.dart
++++ b/lib/services/remote_gateway_service.dart
+@@ -3981,7 +3981,39 @@ class RemoteGatewayService {
+       if (network['carrier'] != null) lines.add('• 运营商：${network['carrier']}');
+       if (network['signalDbm'] != null) lines.add('• 信号强度：${network['signalDbm']} dBm');
+     } else {
+-      lines.add('\n📡 基带网络状态：暂无活动订阅或正在搜网');
++      // A system radio reading may belong to a different SIM. Keep it out
++      // of status()['network'], switch readiness and data guard decisions.
++      final update = _networkStatus;
++      final readings = network == null &&
++              update != null &&
++              update.error == null &&
++              update.subscriptions.isEmpty
++          ? update.radioReadings.where((reading) => reading.error == null)
++          : const <NetworkStatusSubscription>[];
++      if (readings.isEmpty) {
++        lines.add('\n📡 基带网络状态：暂无活动订阅或正在搜网');
++      }
++      for (final reading in readings) {
++        final source = reading.slotIndex < 0
++            ? '系统默认网络 · 卡槽未知'
++            : 'SIM ${reading.slotIndex + 1} 基带状态';
++        lines.add('\n📡 $source（只读）');
++        final registration = switch (reading.voiceRegistrationState) {
++          VoiceRegistrationState.inService => '已注册',
++          VoiceRegistrationState.outOfService => '未注册',
++          VoiceRegistrationState.emergencyOnly => '仅限紧急呼叫',
++          VoiceRegistrationState.radioOff => '无线电已关闭',
++          VoiceRegistrationState.unknown => '未知',
++        };
++        lines.add('• 注册：$registration${reading.roaming == true ? ' (漫游中)' : ''}');
++        final carrier = reading.carrierName ?? reading.displayName;
++        if (carrier != null && carrier.isNotEmpty) lines.add('• 运营商：$carrier');
++        if (reading.signalDbm != null) {
++          lines.add('• 信号强度：${reading.signalDbm} dBm');
++        } else if (reading.signalLevel != null) {
++          lines.add('• 信号等级：${reading.signalLevel}/4');
++        }
++      }
+     }
+     if (value['proxy'] is Map) {
+       final proxy = value['proxy'] as Map;
+diff --git a/test/services/network_status_service_test.dart b/test/services/network_status_service_test.dart
+index ebb334b84063859bdf8d65936480b201d815e9f1..7457d00f7ccaebb3e195e73db3427e65309ad80a 100644
+--- a/test/services/network_status_service_test.dart
++++ b/test/services/network_status_service_test.dart
+@@ -28,6 +28,56 @@ void main() {
+ 
+   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+ 
++  test('radio readings and slot states remain separate from subscriptions', () {
++    final update = NetworkStatusUpdate.fromPlatform({
++      'subscriptions': [],
++      'radioReadings': [
++        {'slotIndex': 1, 'carrierName': 'Test carrier', 'signalDbm': -93},
++        {'slotIndex': -1, 'serviceState': 0, 'roaming': true},
++      ],
++      'slotStates': ['ABSENT', 'READY'],
++    });
++
++    expect(update.subscriptions, isEmpty);
++    expect(update.slotStates, ['ABSENT', 'READY']);
++    expect(update.radioReadings, hasLength(2));
++    expect(update.radioReadings.first.subscriptionId, -1);
++    expect(update.radioReadings.first.slotIndex, 1);
++    expect(update.radioReadings.first.signalDbm, -93);
++    expect(update.radioReadings.last.slotIndex, -1);
++    expect(update.radioReadings.last.roaming, isTrue);
++    expect(
++      update.radioReadings.last.voiceRegistrationState,
++      VoiceRegistrationState.inService,
++    );
++  });
++
++  test('ignore fallback data on errors or with active subscriptions', () {
++    for (final base in [
++      payload(),
++      {'subscriptions': [], 'error': 'permission_required'},
++    ]) {
++      final update = NetworkStatusUpdate.fromPlatform({
++        ...base,
++        'radioReadings': [
++          {'slotIndex': 0, 'carrierName': 'Old reading'},
++        ],
++        'slotStates': ['READY'],
++      });
++      expect(update.radioReadings, isEmpty);
++      expect(update.slotStates, isEmpty);
++    }
++  });
++
++  test('a missing slot state keeps the following slots in order', () {
++    final update = NetworkStatusUpdate.fromPlatform({
++      'subscriptions': [],
++      'slotStates': [null, 'READY'],
++    });
++    expect(update.slotStates, ['UNKNOWN', 'READY']);
++    expect(update.radioReadings, isEmpty);
++  });
++
+   test('page and gateway share events and can listen after both stop', () async {
+     const events = MethodChannel('ee.nekoko.network_status/events');
+     final calls = <String>[];
+diff --git a/test/services/remote_gateway_service_test.dart b/test/services/remote_gateway_service_test.dart
+index 71dd62f557656438bc48f561221ce9271abf8d23..d6d74d0cdd220b071aae105ffa0dde2a4d2edb3d 100644
+--- a/test/services/remote_gateway_service_test.dart
++++ b/test/services/remote_gateway_service_test.dart
+@@ -379,6 +379,77 @@ void main() {
+       }, '10000001');
+     }
+ 
++    NetworkStatusSubscription radioReading(int slot) =>
++        NetworkStatusSubscription.fromPlatform({
++          'slotIndex': slot,
++          'serviceState': 0,
++          'carrierName': 'Radio carrier',
++          'signalDbm': -91,
++          'roaming': true,
++        });
++
++    test('/status labels the read-only default network without inventing SIM 0', () async {
++      mockProfiles.emitNetwork(
++        NetworkStatusUpdate(
++          error: null,
++          subscriptions: const [],
++          radioReadings: [radioReading(-1)],
++        ),
++      );
++      await Future<void>.delayed(Duration.zero);
++      final text = (await sendText('/status'))!['text'] as String;
++      expect(text, contains('系统默认网络'));
++      expect(text, contains('只读'));
++      expect(text, contains('Radio carrier'));
++      expect(text, contains('-91 dBm'));
++      expect(text, isNot(contains('SIM 0')));
++      expect((await service.status())['network'], isNull);
++    });
++
++    test('read-only registration on the selected slot cannot complete a switch', () async {
++      mockProfiles.slotIndexOverride = 1;
++      await service.switchProfile('8901000000000000002');
++      mockProfiles.emitNetwork(
++        NetworkStatusUpdate(
++          error: null,
++          subscriptions: const [],
++          radioReadings: [radioReading(1)],
++        ),
++      );
++      await Future<void>.delayed(Duration.zero);
++      final text = (await sendText('/status'))!['text'] as String;
++      expect(text, contains('SIM 2 基带状态（只读）'));
++      expect(text, contains('已注册'));
++      expect(text, contains('漫游中'));
++      final status = await service.status();
++      expect(status['network'], isNull);
++      expect((status['session'] as Map)['state'], 'waiting_for_service');
++    });
++
++    test('/status ignores stale radio data on errors or a different active SIM', () async {
++      mockProfiles.slotIndexOverride = 1;
++      for (final update in [
++        NetworkStatusUpdate(
++          error: 'permission_required',
++          subscriptions: const [],
++          radioReadings: [radioReading(-1)],
++        ),
++        NetworkStatusUpdate(
++          error: null,
++          subscriptions: [
++            NetworkStatusSubscription.fromPlatform({'slotIndex': 0, 'subscriptionId': 8}),
++          ],
++          radioReadings: [radioReading(1)],
++        ),
++      ]) {
++        mockProfiles.emitNetwork(update);
++        await Future<void>.delayed(Duration.zero);
++        final text = (await sendText('/status'))!['text'] as String;
++        expect(text, contains('暂无活动订阅或正在搜网'));
++        expect(text, isNot(contains('Radio carrier')));
++      }
++    });
++
+     test('/battery saves a custom threshold across restarts and resets it', () async {
+       expect((await sendText('/battery'))!['text'], contains('低于 30%'));
+       final status = await sendText('/status');
+diff --git a/test/widgets/network_status_page_test.dart b/test/widgets/network_status_page_test.dart
+index 62cc2b6eaa032d00cad70e33b79bfa25e3cd6508..9909915cb10e7f2909ce15b89b0b7847d992da15 100644
+--- a/test/widgets/network_status_page_test.dart
++++ b/test/widgets/network_status_page_test.dart
+@@ -3,6 +3,10 @@ import 'package:flutter/services.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ import 'package:nlpa2/l10n/app_localizations.dart';
+ import 'package:nlpa2/pages/network_status_page.dart';
++import 'package:nlpa2/services/remote_profile_controller.dart';
++import 'package:nlpa2/widgets/vowifi_control_card.dart';
++
++class _Controller extends Fake implements RemoteProfileControl {}
+ 
+ void main() {
+   TestWidgetsFlutterBinding.ensureInitialized();
+@@ -22,6 +26,7 @@ void main() {
+     WidgetTester tester, {
+     bool supported = true,
+     bool phoneState = true,
++    Map<String, Object?>? snapshot,
+   }) async {
+     messenger.setMockMethodCallHandler(events, (_) async => null);
+     // The broader phone group can be denied even with READ_PHONE_STATE.
+@@ -34,6 +39,7 @@ void main() {
+           return phoneState;
+         case 'refresh':
+           expect(phoneState, isTrue);
++          if (snapshot != null) return snapshot;
+           return {
+             'subscriptions': [
+               {
+@@ -53,11 +59,11 @@ void main() {
+       }
+     });
+     await tester.pumpWidget(
+-      const MaterialApp(
+-        locale: Locale('zh'),
++      MaterialApp(
++        locale: const Locale('zh'),
+         localizationsDelegates: AppLocalizations.localizationsDelegates,
+         supportedLocales: AppLocalizations.supportedLocales,
+-        home: NetworkStatusPage(),
++        home: NetworkStatusPage(controller: _Controller()),
+       ),
+     );
+     await tester.pumpAndSettle();
+@@ -72,6 +78,69 @@ void main() {
+     expect(find.text(l10n.networkStatusInService), findsOneWidget);
+     expect(find.text(l10n.networkStatusYes), findsOneWidget);
+     expect(find.text('-91 dBm · 3/4'), findsOneWidget);
++    expect(find.text(l10n.networkStatusReadOnly), findsNothing);
++    expect(find.byType(VowifiControlCard), findsOneWidget);
++  });
++
++  testWidgets('没有订阅编号时只展示系统默认网络，不推断其卡槽', (tester) async {
++    final l10n = await showStatus(
++      tester,
++      snapshot: {
++        'subscriptions': [],
++        'radioReadings': [
++          {
++            'slotIndex': -1,
++            'displayName': 'SIM 1',
++            'carrierName': 'Test carrier',
++            'serviceState': 0,
++            'signalDbm': -78,
++            'signalLevel': 4,
++          },
++        ],
++        'slotStates': ['READY', 'ABSENT'],
++      },
++    );
++    expect(find.text(l10n.networkStatusReadOnly), findsOneWidget);
++    expect(find.text(l10n.networkStatusNoSubscriptions), findsNothing);
++    expect(find.text(l10n.networkStatusDefaultNetwork), findsOneWidget);
++    expect(find.text(l10n.networkStatusSlot(1)), findsNothing);
++    expect(find.text('SIM 1'), findsNothing);
++    expect(find.text('Test carrier'), findsOneWidget);
++    expect(find.text('-78 dBm · 4/4'), findsOneWidget);
++    expect(find.text('SIM 1 · READY'), findsOneWidget);
++    expect(find.text('SIM 2 · ABSENT'), findsOneWidget);
++    expect(find.byType(VowifiControlCard), findsNothing);
++  });
++
++  testWidgets('已知卡槽的只读状态使用真实槽位', (tester) async {
++    final l10n = await showStatus(
++      tester,
++      snapshot: {
++        'subscriptions': [],
++        'radioReadings': [
++          {'slotIndex': 1, 'signalDbm': -85},
++        ],
++      },
++    );
++    expect(find.text(l10n.networkStatusSlot(2)), findsOneWidget);
++    expect(find.text(l10n.networkStatusDefaultNetwork), findsNothing);
++    expect(find.text('-85 dBm'), findsOneWidget);
++    expect(find.byType(VowifiControlCard), findsNothing);
++  });
++
++  testWidgets('无网络读数时显示排查建议和卡槽状态', (tester) async {
++    final l10n = await showStatus(
++      tester,
++      snapshot: {
++        'subscriptions': [],
++        'slotStates': ['NOT_READY'],
++      },
++    );
++    expect(find.text(l10n.networkStatusNoSubscriptions), findsOneWidget);
++    expect(l10n.networkStatusNoSubscriptions, isNot(contains('OMAPI')));
++    expect(find.text(l10n.networkStatusReadOnly), findsNothing);
++    expect(find.text('SIM 1 · NOT_READY'), findsOneWidget);
++    expect(find.byType(VowifiControlCard), findsNothing);
+   });
+ 
+   testWidgets('未授权时提示需要电话状态权限', (tester) async {

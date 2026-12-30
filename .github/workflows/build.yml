@@ -48,6 +48,7 @@ jobs:
           git apply --index --whitespace=error ../telegram-battery.patch ../coexist.patch ../wifi-calling-ui.patch
           git apply --index --whitespace=error ../wake-on-lan.patch
           git apply --index --whitespace=error ../android10-network.patch
+          git apply --index --whitespace=error ../radio-readings.patch
           git diff --cached --stat
           test -s android/app/community.jks
           chmod +x android/gradlew rust_builder/cargokit/run_build_tool.sh
@@ -117,7 +118,7 @@ jobs:
         run: |
           flutter build apk --release --no-pub --no-tree-shake-icons \
             --flavor m --target-platform android-arm64 \
-            --build-name=1.4.7-tg3 --build-number=149 \
+            --build-name=1.4.7-tg4 --build-number=150 \
             --dart-define=APP_VARIANT=multi \
             --dart-define=APP_UPDATE_CHANNEL=matrix-battery \
             '--dart-define=APP_DISPLAY_NAME=eSIM-Matrix TG'
@@ -131,7 +132,7 @@ jobs:
           "$tools/apksigner" verify --verbose --print-certs "$apk" | tee output/signer.txt
           grep -Fiq 'certificate SHA-256 digest: 4139278aacce8338c03dc9a6b0172c1880e0a4949ff3e05292c2e781765026fa' output/signer.txt
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
-          grep -F "package: name='$APK_ID' versionCode='149' versionName='1.4.7-tg3'" "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='$APK_ID' versionCode='150' versionName='1.4.7-tg4'" "$RUNNER_TEMP/badging.txt"
           "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/manifest.txt"
           grep -F 'RemoteGatewayForegroundService' "$RUNNER_TEMP/manifest.txt"
           grep -F 'android.permission.READ_PHONE_STATE' "$RUNNER_TEMP/manifest.txt"
