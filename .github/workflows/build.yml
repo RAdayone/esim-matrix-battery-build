@@ -49,6 +49,7 @@ jobs:
           git apply --index --whitespace=error ../wake-on-lan.patch
           git apply --index --whitespace=error ../android10-network.patch
           git apply --index --whitespace=error ../radio-readings.patch
+          git apply --index --whitespace=error ../ims-status.patch
           git diff --cached --stat
           test -s android/app/community.jks
           chmod +x android/gradlew rust_builder/cargokit/run_build_tool.sh
@@ -77,15 +78,18 @@ jobs:
           rustup toolchain install "$CARGOKIT_TOOLCHAIN" --profile minimal --target aarch64-linux-android
           cargo +"$CARGOKIT_TOOLCHAIN" fetch --locked --manifest-path source/rust/Cargo.toml
 
-      - name: Check Wake-on-LAN packet bytes and subnet broadcast addresses
+      - name: Check VoWiFi evidence, Wake-on-LAN packets and subnet broadcasts
         working-directory: source
         run: |
           pkg=io/github/hg552/esimmatrix
           main="android/app/src/main/kotlin/$pkg"
-          out="$RUNNER_TEMP/wol-classes"
+          out="$RUNNER_TEMP/radio-classes"
           kotlinc -classpath "$ANDROID_HOME/platforms/android-36/android.jar" \
+            "$main/ImsEvidence.kt" "$main/ImsStatusReader.kt" "$main/ImsStatusProbe.kt" \
+            "android/app/src/test/kotlin/$pkg/ImsEvidenceTest.kt" \
             "$main/WakeOnLanPacket.kt" "$main/WakeOnLan.kt" \
             "android/app/src/test/kotlin/$pkg/WakeOnLanPacketTest.kt" -d "$out"
+          kotlin -classpath "$out" io.github.hg552.esimmatrix.ImsEvidenceTest
           kotlin -classpath "$out" io.github.hg552.esimmatrix.WakeOnLanPacketTestKt
 
       - name: Prepare Flutter 3.47.2
@@ -101,9 +105,10 @@ jobs:
         run: |
           flutter pub get --enforce-lockfile
           dart analyze lib/services/telegram_wol.dart test/services/telegram_wol_test.dart
-          dart analyze lib/services/network_status_service.dart lib/pages/network_status_page.dart
+          dart analyze lib/services/network_status_service.dart lib/services/ims_status_service.dart lib/pages/network_status_page.dart
           flutter test --no-pub --reporter expanded --concurrency=2 \
             test/services/network_status_service_test.dart \
+            test/services/ims_status_service_test.dart \
             test/widgets/network_status_page_test.dart \
             test/services/telegram_wol_test.dart \
             test/widgets/vowifi_control_card_test.dart \
@@ -118,7 +123,7 @@ jobs:
         run: |
           flutter build apk --release --no-pub --no-tree-shake-icons \
             --flavor m --target-platform android-arm64 \
-            --build-name=1.4.7-tg4 --build-number=150 \
+            --build-name=1.4.7-tg5 --build-number=151 \
             --dart-define=APP_VARIANT=multi \
             --dart-define=APP_UPDATE_CHANNEL=matrix-battery \
             '--dart-define=APP_DISPLAY_NAME=eSIM-Matrix TG'
@@ -132,7 +137,7 @@ jobs:
           "$tools/apksigner" verify --verbose --print-certs "$apk" | tee output/signer.txt
           grep -Fiq 'certificate SHA-256 digest: 4139278aacce8338c03dc9a6b0172c1880e0a4949ff3e05292c2e781765026fa' output/signer.txt
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
-          grep -F "package: name='$APK_ID' versionCode='150' versionName='1.4.7-tg4'" "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='$APK_ID' versionCode='151' versionName='1.4.7-tg5'" "$RUNNER_TEMP/badging.txt"
           "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/manifest.txt"
           grep -F 'RemoteGatewayForegroundService' "$RUNNER_TEMP/manifest.txt"
           grep -F 'android.permission.READ_PHONE_STATE' "$RUNNER_TEMP/manifest.txt"
