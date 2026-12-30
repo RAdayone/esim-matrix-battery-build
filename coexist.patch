@@ -1,0 +1,16 @@
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -77,9 +77,9 @@
+         }
+         create("m") {
+             dimension = "version"
+-            applicationId = "io.github.hg552.esimmatrix.multi"
+-            manifestPlaceholders["appName"] = "eSIM-Matrix"
+-            signingConfig = signingConfigs.getByName("esim9")
++            applicationId = "io.github.hg552.esimmatrix.battery"
++            manifestPlaceholders["appName"] = "eSIM-Matrix TG"
++            signingConfig = signingConfigs.getByName("community")
+         }
+ 
+         create("privileged") {

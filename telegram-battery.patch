@@ -1,0 +1,468 @@
+diff --git a/README.md b/README.md
+index 279ce60a8297421bc8a7a0662437b238bb55326e..9a656a094a6312958115ff9f8aac0f74038545b2 100644
+--- a/README.md
++++ b/README.md
+@@ -26,7 +26,7 @@
+ - **🔑 验证码单击复制 + 失败重发 + 来电提醒**：智能提取 4~8 位数字与 `G-xxxxxx` 验证码并以 `<code>123456</code>` 置顶（在 Telegram 中点一下即复制），短信下方附带 **`[ 🏠 切回主卡 ]`** 快捷按钮；内置网络闪断指数退避重试队列与呼入来电振铃提醒。
+ - **🛡️ 定时自动保号 (`/keepalive`) & 芯片闪存自洁**：支持按周期（如每 90/180 天）全自动切卡漫游驻网 3 分钟后切回主卡；切卡稳定后本地静默秒清 `Enable/Disable` 通知，避免 `TRANSMIT_FAILED` 信道冲突与 NVRAM 闪存写满。
+ - **💻 暗色 Web 控制台 (`:8787`) & REST API**：提供轻量现代化的暗色 Web 仪表盘与完整 REST API，支持局域网或 Tailscale 异地虚拟内网直接访问，提供整机状态概览、一键切卡、3D 联动配置、FlClash 测通与短信/验证码实时收件箱。
+-- **🔋 备用机断电 / 低电量告警**：实时监控手机电量、充电与温度状态，意外断电、拔线或低电量自动推送 Telegram 紧急告警。
++- **🔋 备用机低电量与高温告警**：Telegram 默认在未充电且电量低于 30% 时提醒，拔线本身不触发提醒。电池温度达到 45°C 时，无论是否充电都会提醒。两类提醒各自每 30 分钟最多一次。Webhook 仍保留原有断电、低电量（≤20%）和高温告警。
+ - **🩺 硬件与接口深度自愈诊断 & 一键排查报告**：空卡槽/未识别读卡器时原位展开诊断卡片，内置 10 种常见硬件与 ROM 根因分析，并提供一键脱敏排查报告复制功能，秒级定位 OMAPI / QRTR / SE HAL 接口问题。
+ - **🔔 自动检查新版本 & Telegram 推送**：App 启动与网关常驻时自动检查更新，发现新版本直接推送通知（含更新日志与下载地址）。
+ 
+@@ -221,6 +221,7 @@ ESTK MAX 内部拥有两颗独立的物理安全元件。在 eSIM-Matrix 中无
+ | :--- | :--- |
+ | `/list` | 查看卡内 eSIM 列表、**芯片剩余空间 (KB)**、**EID**，通过内联按钮一键切卡 / 5分接码 / 删卡 / 改名 |
+ | `/status` | 查看当前基带漫游注册、运营商、信号强度 (`dBm`)、**宿主机电量/温度**、FlClash 代理与定位联动状态 |
++| `/battery` | 查看 Telegram 低电量提醒阈值。用 `/battery 25` 设为低于 25% 时提醒（可选 1 到 100 的整数），重启后保留。用 `/battery reset` 恢复默认的 30% |
+ | `/use <序号>` | **持久切换** 到指定卡（一直保持生效，不自动回滚） |
+ | `/use_temp <序号>` | **临时切换 5 分钟接码**（倒计时结束后全自动切回默认主卡并恢复代理和定位） |
+ | `/default` | 将当前激活的卡片设为**默认主卡** |
+diff --git a/lib/services/device_health_alerts.dart b/lib/services/device_health_alerts.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..021a0f1c1c436dfbba6c2e56e63afd8226aae7ac
+--- /dev/null
++++ b/lib/services/device_health_alerts.dart
+@@ -0,0 +1,54 @@
++import 'sms_relay_service.dart';
++
++enum DeviceHealthAlert { powerDisconnected, lowBattery, highTemperature }
++
++class DeviceHealthAlerts {
++  static const defaultBatteryThreshold = 30;
++  static const highTemperatureCelsius = 45;
++  static const reminderInterval = Duration(minutes: 30);
++  DateTime? _lastLowBattery;
++  DateTime? _lastHighTemperature;
++  DateTime? _lastWebhookAlert;
++  bool? _wasCharging;
++
++  ({List<DeviceHealthAlert> telegram, DeviceHealthAlert? webhook}) check(
++    DeviceHealthStatus health,
++    DateTime now, {
++    int batteryThreshold = defaultBatteryThreshold,
++  }) {
++    final percent = health.batteryPercent;
++    final onBattery = !health.charging && percent != null && percent >= 0;
++    final hot = (health.temperatureCelsius ?? 0) >= highTemperatureCelsius;
++    final disconnected =
++        percent != null && _wasCharging == true && !health.charging;
++    if (percent != null) _wasCharging = health.charging;
++
++    bool due(DateTime? last) =>
++        last == null || now.difference(last) >= reminderInterval;
++
++    // Low battery must not silence a temperature warning, or vice versa.
++    final telegram = <DeviceHealthAlert>[];
++    if (hot && due(_lastHighTemperature)) {
++      telegram.add(DeviceHealthAlert.highTemperature);
++      _lastHighTemperature = now;
++    }
++    if (onBattery && percent < batteryThreshold && due(_lastLowBattery)) {
++      telegram.add(DeviceHealthAlert.lowBattery);
++      _lastLowBattery = now;
++    }
++
++    // The Webhook keeps its original unplug, threshold and cooldown rules.
++    DeviceHealthAlert? webhook;
++    if (disconnected) {
++      webhook = DeviceHealthAlert.powerDisconnected;
++    } else if (due(_lastWebhookAlert)) {
++      if (onBattery && percent <= 20) {
++        webhook = DeviceHealthAlert.lowBattery;
++      } else if (hot) {
++        webhook = DeviceHealthAlert.highTemperature;
++      }
++    }
++    if (webhook != null) _lastWebhookAlert = now;
++    return (telegram: telegram, webhook: webhook);
++  }
++}
+diff --git a/lib/services/remote_gateway_service.dart b/lib/services/remote_gateway_service.dart
+index aebaeb686cb09f94a76b46d01eb7fab31f92e234..0bf41f1f31df631302a8d95ee1a12f9cc1268466 100644
+--- a/lib/services/remote_gateway_service.dart
++++ b/lib/services/remote_gateway_service.dart
+@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
+ import '../utils/zxing_decoder.dart'
+     if (dart.library.js_interop) '../utils/zxing_decoder_web.dart';
+ import '../adapter/omapi/omapi_safety.dart';
++import 'device_health_alerts.dart';
+ import 'update_notifier.dart';
+ import 'update_service.dart';
+ import 'remote_profile_controller.dart';
+@@ -150,6 +151,8 @@ class RemoteGatewayService {
+   static const String _defaultKey = 'remote_gateway.default.v1';
+   static const String _lastSwitchKey = 'remote_gateway.last_switch.v1';
+   static const String _telegramOffsetKey = 'remote_gateway.telegram_offset.v1';
++  static const String _batteryThresholdKey =
++      'remote_gateway.telegram_battery_threshold.v1';
+   static const String _keepAliveKey = 'remote_gateway.keepalive.v1';
+   static final Logger _log = Logger('RemoteGatewayService');
+ 
+@@ -191,8 +194,8 @@ class RemoteGatewayService {
+   int _switchCompletedAtMillis = 0;
+   bool _basebandKickTriggered = false;
+   String? _lastTelegramError;
+-  bool? _wasCharging;
+-  int _lastHealthAlertMillis = 0;
++  final _healthAlerts = DeviceHealthAlerts();
++  int _batteryThreshold = DeviceHealthAlerts.defaultBatteryThreshold;
+   int _maintenanceTickCount = 0;
+   final ProxyLinkageService _proxyLinkage = ProxyLinkageService();
+   final ProxyMappingResolver _proxyResolver = const ProxyMappingResolver();
+@@ -265,6 +268,12 @@ class RemoteGatewayService {
+     );
+     unawaited(_profiles.refreshNetworkStatus().catchError((Object _) {}));
+     await _restoreFallback();
++    final prefs = await SharedPreferences.getInstance();
++    final savedThreshold = prefs.get(_batteryThresholdKey);
++    _batteryThreshold =
++        savedThreshold is int && _validBatteryThreshold(savedThreshold)
++        ? savedThreshold
++        : DeviceHealthAlerts.defaultBatteryThreshold;
+     await _refreshHttpServer();
+     _serverRefreshTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+       unawaited(_refreshHttpServer());
+@@ -1743,54 +1752,53 @@ class RemoteGatewayService {
+   Future<void> _checkDeviceHealthAlerts() async {
+     try {
+       final health = await _smsRelay.getDeviceHealth();
+-      final now = DateTime.now().millisecondsSinceEpoch;
+-      final prevCharging = _wasCharging;
+-      if (health.batteryPercent != null) {
+-        _wasCharging = health.charging;
++      final alerts = _healthAlerts.check(
++        health,
++        DateTime.now(),
++        batteryThreshold: _batteryThreshold,
++      );
++      if (alerts.webhook case final alert?) {
++        _sendWebhookNotification(_formatHealthAlert(alert, health));
+       }
+-      if (prevCharging == true && !health.charging && health.batteryPercent != null) {
+-        _lastHealthAlertMillis = now;
+-        await _sendTelegramReply(
+-          _TelegramReply(
+-            '⚠️ 【备用机断电告警】\n检测到手机外部充电电源已断开！\n'
+-            '• 当前电量：${health.batteryPercent}%\n'
+-            '• 网络状态：${health.networkType ?? "未知"}\n\n'
+-            '请及时检查插座或充电线，防止电量耗尽失联。',
+-            keyboard: const [
+-              [_TelegramButton('📡 查看设备与基带状态', 'cmd:status')],
+-            ],
++      await Future.wait([
++        for (final alert in alerts.telegram)
++          _sendTelegramOnly(
++            _formatHealthAlert(alert, health, batteryThreshold: _batteryThreshold),
+           ),
+-        );
+-        return;
+-      }
+-      if (now - _lastHealthAlertMillis < 30 * 60 * 1000) return;
+-      if (!health.charging &&
+-          health.batteryPercent != null &&
+-          health.batteryPercent! <= 20) {
+-        _lastHealthAlertMillis = now;
+-        await _sendTelegramReply(
+-          _TelegramReply(
+-            '🚨 【备用机低电量告警】\n当前电量仅剩 ${health.batteryPercent}% 且未处于充电状态，即将面临关机失联！',
+-            keyboard: const [
+-              [_TelegramButton('📡 查看设备状态', 'cmd:status')],
+-            ],
+-          ),
+-        );
+-      } else if (health.temperatureCelsius != null &&
+-          health.temperatureCelsius! >= 45.0) {
+-        _lastHealthAlertMillis = now;
+-        await _sendTelegramReply(
+-          _TelegramReply(
+-            '🔥 【备用机高温告警】\n当前电池温度达 ${health.temperatureCelsius!.toStringAsFixed(1)}°C，请注意备用机散热环境！',
+-            keyboard: const [
+-              [_TelegramButton('📡 查看设备状态', 'cmd:status')],
+-            ],
+-          ),
+-        );
+-      }
++      ]);
+     } catch (_) {}
+   }
+ 
++  _TelegramReply _formatHealthAlert(
++    DeviceHealthAlert alert,
++    DeviceHealthStatus health, {
++    int? batteryThreshold,
++  }) => switch (alert) {
++    DeviceHealthAlert.powerDisconnected => _TelegramReply(
++      '⚠️ 【备用机断电告警】\n检测到手机外部充电电源已断开！\n'
++      '• 当前电量：${health.batteryPercent}%\n'
++      '• 网络状态：${health.networkType ?? "未知"}\n\n'
++      '请及时检查插座或充电线，防止电量耗尽失联。',
++      keyboard: const [
++        [_TelegramButton('📡 查看设备与基带状态', 'cmd:status')],
++      ],
++    ),
++    DeviceHealthAlert.lowBattery => _TelegramReply(
++      batteryThreshold == null
++          ? '🚨 【备用机低电量告警】\n当前电量仅剩 ${health.batteryPercent}% 且未处于充电状态，即将面临关机失联！'
++          : '🚨 【备用机低电量告警】\n当前电量 ${health.batteryPercent}%，低于设定的 $batteryThreshold%，且未充电。请及时接通电源。',
++      keyboard: const [
++        [_TelegramButton('📡 查看设备状态', 'cmd:status')],
++      ],
++    ),
++    DeviceHealthAlert.highTemperature => _TelegramReply(
++      '🔥 【备用机高温告警】\n当前电池温度达 ${health.temperatureCelsius!.toStringAsFixed(1)}°C，请注意备用机散热环境！',
++      keyboard: const [
++        [_TelegramButton('📡 查看设备状态', 'cmd:status')],
++      ],
++    ),
++  };
++
+   Future<void> _checkScheduledKeepAlive() async {
+     if (!_running || _session != null) return;
+     try {
+@@ -2453,6 +2461,7 @@ class RemoteGatewayService {
+         'commands': [
+           {'command': 'list', 'description': '📋 卡内 eSIM 列表与快捷按钮面板'},
+           {'command': 'status', 'description': '📡 基带漫游、电量温度与芯片空间状态'},
++          {'command': 'battery', 'description': '🔋 查看或设置低电量提醒阈值（如 /battery 30）'},
+           {'command': 'keepalive', 'description': '🛡️ 定时自动切卡保号管理'},
+           {'command': 'kick', 'description': '⚡ 快速刷新基带重搜网络 (防跨国漫游搜网卡顿)'},
+           {'command': 'readers', 'description': '🔀 切换物理卡槽 / 读卡器 (SIM 1 / SIM 2)'},
+@@ -2690,7 +2699,7 @@ class RemoteGatewayService {
+         ? ''
+         : trimmedText.substring(firstNewline + 1).trim();
+     final command = RegExp(
+-      r'^/(start|help|menu|list|status|use|use_temp|back|default|rename|keepalive|keepalive_now|readers|reader|retry_sms|download|download_test|delete|delete_confirm|delete_cancel|announce|guard|guard_toggle|guard_now|proxy|proxy_toggle|proxy_group|proxy_node|location|location_stop|tunnel|kick)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$',
++      r'^/(start|help|menu|list|status|battery|use|use_temp|back|default|rename|keepalive|keepalive_now|readers|reader|retry_sms|download|download_test|delete|delete_confirm|delete_cancel|announce|guard|guard_toggle|guard_now|proxy|proxy_toggle|proxy_group|proxy_node|location|location_stop|tunnel|kick)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$',
+       caseSensitive: false,
+     ).firstMatch(commandLine);
+     if (command == null) return null;
+@@ -3377,6 +3386,37 @@ class RemoteGatewayService {
+     );
+   }
+ 
++  static bool _validBatteryThreshold(int value) => value >= 1 && value <= 100;
++
++  Future<_TelegramReply> _batteryCommand(String argument) async {
++    if (argument.isNotEmpty) {
++      final reset = argument.toLowerCase() == 'reset';
++      final match = RegExp(r'^([0-9]{1,3})[%％]?$').firstMatch(argument);
++      final value = reset
++          ? DeviceHealthAlerts.defaultBatteryThreshold
++          : int.tryParse(match?.group(1) ?? '');
++      if (value == null || !_validBatteryThreshold(value)) {
++        return const _TelegramReply(
++          '❌ 请输入 1 到 100 之间的整数，例如 /battery 25。发送 /battery reset 恢复默认值。',
++        );
++      }
++      final prefs = await SharedPreferences.getInstance();
++      final saved = reset
++          ? await prefs.remove(_batteryThresholdKey)
++          : await prefs.setInt(_batteryThresholdKey, value);
++      if (!saved) return const _TelegramReply('❌ 低电量提醒阈值保存失败，请重试。');
++      _batteryThreshold = value;
++    }
++    return _TelegramReply(
++      '${argument.isEmpty ? "🔋 当前设置" : "✅ 已保存"}\n'
++      '未充电且电量低于 $_batteryThreshold% 时提醒。\n'
++      '电池温度达到 ${DeviceHealthAlerts.highTemperatureCelsius}°C 时提醒。'
++      '两类提醒各自每 ${DeviceHealthAlerts.reminderInterval.inMinutes} 分钟最多一次。\n\n'
++      '发送 /battery 25 可将阈值设为 25%，可选 1 到 100 的整数。\n'
++      '发送 /battery reset 恢复默认值 ${DeviceHealthAlerts.defaultBatteryThreshold}%。',
++    );
++  }
++
+   Future<_TelegramReply> _executeTelegramCommand(
+     String name,
+     String argument,
+@@ -3395,6 +3435,8 @@ class RemoteGatewayService {
+           );
+         case 'list':
+           return await _buildListReply();
++        case 'battery':
++          return await _batteryCommand(argument);
+         case 'status':
+           return _TelegramReply(
+             _formatStatus(await status()),
+@@ -3403,6 +3445,7 @@ class RemoteGatewayService {
+                 _TelegramButton('🔄 刷新信号与电量状态', 'cmd:status'),
+                 _TelegramButton('📋 卡内 eSIM 列表', 'cmd:list'),
+               ],
++              [_TelegramButton('🔋 低电量提醒设置', 'cmd:battery')],
+               [
+                 _TelegramButton('🛡️ 定时保号管理', 'cmd:keepalive'),
+                 _TelegramButton('🔀 切换卡槽/读卡器', 'cmd:readers'),
+@@ -4175,6 +4218,11 @@ class RemoteGatewayService {
+   }
+ 
+   Future<void> _sendTelegramReply(_TelegramReply reply) async {
++    _sendWebhookNotification(reply);
++    await _sendTelegramOnly(reply);
++  }
++
++  void _sendWebhookNotification(_TelegramReply reply) {
+     final config = _configuration;
+     if (config?.webhookEndpoint != null && config?.webhookToken != null) {
+       final rawPayload = reply.toPayload('webhook');
+@@ -4187,6 +4235,10 @@ class RemoteGatewayService {
+         }).catchError((Object _) {}),
+       );
+     }
++  }
++
++  Future<void> _sendTelegramOnly(_TelegramReply reply) async {
++    final config = _configuration;
+     final token = config?.telegramToken;
+     final chatId = config?.telegramChatId;
+     if (token == null || chatId == null) return;
+diff --git a/test/services/device_health_alerts_test.dart b/test/services/device_health_alerts_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..61777934c4860311e94f8dae8d67c4e2248ad1dd
+--- /dev/null
++++ b/test/services/device_health_alerts_test.dart
+@@ -0,0 +1,97 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:nlpa2/services/device_health_alerts.dart';
++import 'package:nlpa2/services/sms_relay_service.dart';
++
++void main() {
++  const charging = DeviceHealthStatus(batteryPercent: 15, charging: true);
++  const low = DeviceHealthStatus(batteryPercent: 29);
++  const hot = DeviceHealthStatus(batteryPercent: 20, temperatureCelsius: 45);
++  const disconnected = DeviceHealthAlert.powerDisconnected;
++  const lowBattery = DeviceHealthAlert.lowBattery;
++  const highTemperature = DeviceHealthAlert.highTemperature;
++  final start = DateTime.utc(2026);
++  late DeviceHealthAlerts alerts;
++  setUp(() {
++    alerts = DeviceHealthAlerts();
++  });
++
++  void check(
++    int minute,
++    DeviceHealthStatus health, {
++    List<DeviceHealthAlert> telegram = const [],
++    DeviceHealthAlert? webhook,
++  }) {
++    final result = alerts.check(health, start.add(Duration(minutes: minute)));
++    expect(
++      result.telegram,
++      unorderedEquals(telegram),
++      reason: 'minute $minute',
++    );
++    expect(result.webhook, webhook, reason: 'minute $minute');
++  }
++
++  test('Telegram warns below 30% only when not charging', () {
++    check(0, charging);
++    check(1, const DeviceHealthStatus());
++    check(
++      2,
++      const DeviceHealthStatus(batteryPercent: 30),
++      webhook: disconnected,
++    );
++    check(3, low, telegram: [lowBattery]);
++  });
++
++  test('custom Telegram threshold is exclusive and leaves webhook at 20%', () {
++    const level = DeviceHealthStatus(batteryPercent: 20);
++    final first = alerts.check(level, start, batteryThreshold: 20);
++    expect(first.telegram, isEmpty);
++    expect(first.webhook, lowBattery);
++    final next = alerts.check(level, start, batteryThreshold: 21);
++    expect(next.telegram, [lowBattery]);
++    expect(next.webhook, isNull);
++  });
++
++  test('charging does not suppress high temperature alerts', () {
++    const hotCharger = DeviceHealthStatus(
++      batteryPercent: 10,
++      charging: true,
++      temperatureCelsius: 45,
++    );
++    check(0, hotCharger, telegram: [highTemperature], webhook: highTemperature);
++    check(1, low, telegram: [lowBattery], webhook: disconnected);
++  });
++
++  test('only webhook prioritizes unplugging over simultaneous alerts', () {
++    check(0, charging);
++    check(
++      1,
++      hot,
++      telegram: [lowBattery, highTemperature],
++      webhook: disconnected,
++    );
++    check(2, charging);
++    check(3, hot, webhook: disconnected);
++    check(30, hot);
++    check(31, hot, telegram: [lowBattery, highTemperature]);
++    check(33, hot, webhook: lowBattery);
++  });
++
++  test(
++    'Telegram cooldowns are independent while webhook shares 30 minutes',
++    () {
++      const warm = DeviceHealthStatus(
++        batteryPercent: 21,
++        temperatureCelsius: 44.9,
++      );
++      const hotOnly = DeviceHealthStatus(
++        batteryPercent: 70,
++        temperatureCelsius: 45,
++      );
++      check(0, warm, telegram: [lowBattery]);
++      check(1, hotOnly, telegram: [highTemperature], webhook: highTemperature);
++      check(29, hot);
++      check(30, hot, telegram: [lowBattery]);
++      check(31, hot, telegram: [highTemperature], webhook: lowBattery);
++    },
++  );
++}
+diff --git a/test/services/remote_gateway_service_test.dart b/test/services/remote_gateway_service_test.dart
+index 86886106d121aaee8e9bfe9b7e2aa542123bb63f..71dd62f557656438bc48f561221ce9271abf8d23 100644
+--- a/test/services/remote_gateway_service_test.dart
++++ b/test/services/remote_gateway_service_test.dart
+@@ -379,6 +379,42 @@ void main() {
+       }, '10000001');
+     }
+ 
++    test('/battery saves a custom threshold across restarts and resets it', () async {
++      expect((await sendText('/battery'))!['text'], contains('低于 30%'));
++      final status = await sendText('/status');
++      expect(status!['reply_markup'].toString(), contains('cmd:battery'));
++
++      final saved = await sendText('/battery 40');
++      expect(saved!['text'], contains('低于 40%'));
++      await service.stop();
++      service = RemoteGatewayService(
++        smsRelay: const FakeSmsRelay(),
++        profiles: mockProfiles,
++      );
++      await service.start();
++      expect((await sendText('/battery'))!['text'], contains('低于 40%'));
++      expect((await sendText('/battery reset'))!['text'], contains('低于 30%'));
++      expect((await sendText('/battery'))!['text'], contains('低于 30%'));
++    });
++
++    test('/battery rejects invalid values and ignores other chats', () async {
++      expect((await sendText('/battery@MyBot 35%'))!['text'], contains('低于 35%'));
++      for (final invalid in ['0', '-5', '101', '2.5', '0x20', 'ab', '20 30']) {
++        final reply = await sendText('/battery $invalid');
++        expect(reply!['text'], contains('1 到 100'), reason: invalid);
++        expect(reply['text'], startsWith('❌'));
++      }
++      final denied = await service.handleTelegramUpdateForTesting({
++        'message': {
++          'chat': {'id': 10000002, 'type': 'private'},
++          'from': {'id': 10000002, 'is_bot': false},
++          'text': '/battery 55',
++        },
++      }, '10000001');
++      expect(denied, isNull);
++      expect((await sendText('/battery'))!['text'], contains('低于 35%'));
++    });
++
+     test('telegram /location reports state without touching the GPS layer',
+         () async {
+       final payload = await sendText('/location');
