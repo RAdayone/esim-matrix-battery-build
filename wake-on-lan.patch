@@ -364,7 +364,7 @@ index 4f544a1fffe5b7d39c0151ade7e857c14d25ed72..01cac76da1429438f2a31747be0ddaf9
      if (host == 'localhost' || host == '::1' || host.startsWith('fd7a:115c:a1e0:')) {
 diff --git a/lib/services/telegram_wol.dart b/lib/services/telegram_wol.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..42c59b99ebb4117fa3bc11b1e2dd0321ed98f207
+index 0000000000000000000000000000000000000000..b8ce6a2f911d33004ba59672e284fdcdc8827801
 --- /dev/null
 +++ b/lib/services/telegram_wol.dart
 @@ -0,0 +1,131 @@
@@ -390,7 +390,7 @@ index 0000000000000000000000000000000000000000..42c59b99ebb4117fa3bc11b1e2dd0321
 +  static _TelegramReply _panel(Map<String, String> devices, [String? notice]) {
 +    return _TelegramReply(
 +      [
-+        if (notice != null) notice,
++        ?notice,
 +        '🖥 局域网远程开机',
 +        if (devices.isNotEmpty) '点击下方设备即可发送魔术包。',
 +        '请让备用机和电脑连接同一局域网，并在电脑启用网络唤醒。',
@@ -501,10 +501,12 @@ index 0000000000000000000000000000000000000000..42c59b99ebb4117fa3bc11b1e2dd0321
 +}
 diff --git a/test/services/telegram_wol_test.dart b/test/services/telegram_wol_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..0de5f012ef5f5c092ac5c43be8f37a9a50926dac
+index 0000000000000000000000000000000000000000..a938989016501b7b9c8247caeb71db1bfc9d61d6
 --- /dev/null
 +++ b/test/services/telegram_wol_test.dart
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,191 @@
++import 'dart:async';
++
 +import 'package:flutter/services.dart';
 +import 'package:flutter_test/flutter_test.dart';
 +import 'package:nlpa2/services/remote_gateway_service.dart';
@@ -514,13 +516,15 @@ index 0000000000000000000000000000000000000000..0de5f012ef5f5c092ac5c43be8f37a9a
 +
 +class _Relay extends Fake implements SmsRelayService {
 +  final calls = <String>[];
-+  bool offline = false;
++  Exception? error;
++  bool result = true;
 +
 +  @override
 +  Future<bool> wakeOnLan(String mac) async {
 +    calls.add(mac);
-+    if (offline) throw PlatformException(code: 'wol_no_lan');
-+    return true;
++    final failure = error;
++    if (failure != null) throw failure;
++    return result;
 +  }
 +}
 +
@@ -579,7 +583,8 @@ index 0000000000000000000000000000000000000000..0de5f012ef5f5c092ac5c43be8f37a9a
 +
 +  test('Android 通道只传递规范化的 MAC，不允许指定网络地址或端口', () async {
 +    const channel = MethodChannel('ee.nekoko.sms_relay');
-+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++    final messenger =
++        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 +    final calls = <MethodCall>[];
 +    messenger.setMockMethodCallHandler(channel, (call) async {
 +      calls.add(call);
@@ -663,10 +668,31 @@ index 0000000000000000000000000000000000000000..0de5f012ef5f5c092ac5c43be8f37a9a
 +  });
 +
 +  test('没有局域网时提示连接 Wi-Fi，不报告发送成功', () async {
-+    relay.offline = true;
++    relay.error = PlatformException(code: 'wol_no_lan');
 +    final reply = await send('/wol $mac');
 +    expect(reply?['text'], contains('Wi-Fi'));
 +    expect(reply?['text'], isNot(contains('已发送')));
 +    expect(relay.calls, [mac]);
++  });
++
++  test('发包失败或超时会说明结果，不会自动补发', () async {
++    relay.result = false;
++    expect((await send('/wol $mac'))?['text'], contains('发送失败'));
++    relay.error = PlatformException(code: 'wol_send_failed');
++    expect((await send('/wol $mac'))?['text'], contains('发送失败'));
++    relay.error = TimeoutException('send');
++    expect((await send('/wol $mac'))?['text'], contains('无法确认'));
++    expect(relay.calls, [mac, mac, mac]);
++  });
++
++  test('设备已满时拒绝新增，不影响原有设备的唤醒', () async {
++    for (var i = 0; i < 20; i++) {
++      final suffix = i.toString().padLeft(2, '0');
++      await send('/wol add 电脑$i 0211223344$suffix');
++    }
++    expect((await send(addPc))?['text'], contains('已保存 20 台'));
++    await send('/wol PC');
++    await send('/wol 电脑19');
++    expect(relay.calls, ['021122334419']);
 +  });
 +}
