@@ -1,14 +1,27 @@
 # eSIM-Matrix TG
 
-这个私有仓库用于在 GitHub Actions 上编译 ARM64 共存版。工作流拉取 [hg552/eSIM-Matrix 的固定版本](https://github.com/hg552/eSIM-Matrix/tree/429bea2d34e6bb57d4db66534f3524d9eaef37e8)，应用补丁，测试 Wi-Fi 通话界面、告警和命令，再检查 APK 的签名、包名、版本号、网关服务和 Rust 原生库。
+**当前版本为 TG4 · 1.4.7-tg4（150）· Android ARM64**。可覆盖更新 TG 共存版（147 至 149），保留现有 TG 设置。原版和 TG 版各自存储数据。
 
-### 1.4.7-tg4（150）
+[中文更新记录与补丁索引](CHANGELOG.md) · [TG4 测试和构建结果](https://github.com/RAdayone/esim-matrix-battery-build/actions/runs/52721277596) · [手动构建](https://github.com/RAdayone/esim-matrix-battery-build/actions/workflows/build.yml)
 
-可以覆盖更新 eSIM-Matrix TG（147 至 149）。请保留现有安装和数据。之前的低电量和高温提醒、远程开机及 Wi-Fi 通话提示修复都已保留。
+这是独立的私有构建仓库。完整源码来自 [hg552/eSIM-Matrix 的固定提交 `429bea2d`](https://github.com/hg552/eSIM-Matrix/tree/429bea2d34e6bb57d4db66534f3524d9eaef37e8)。本仓库保存 6 份补丁和 [GitHub Actions 工作流](.github/workflows/build.yml)，构建时拉取源码并按顺序应用补丁。上游发布新版不会自动改变这里的构建内容。
+
+| 版本 | 主要变化 | 使用入口 |
+| --- | --- | --- |
+| TG4 | 活动订阅列表为空时，尝试按卡槽读取基带状态 | 手机「网络状态」或 TG `/status` |
+| TG3 | 网络状态适配 Android 10 和 11，修复返回前台后不刷新 | 手机「网络状态」 |
+| TG2 | 新增局域网远程开机，修复 Wi-Fi 通话开关误报写入失败 | TG `/wol`、手机「网络状态」 |
+| 初版 | 支持与原版共存，可调整低电量阈值，取消单独断电提醒，保留高温提醒 | TG `/battery` |
+
+## 基带网络状态
 
 网络状态页和 TG 的 `/status` 支持 Android 10 及以上版本。Android 10、11 使用 PhoneStateListener，Android 12 及以上使用 TelephonyCallback。打开网络状态页时，请允许读取电话状态。查询状态不需要 root 或通话记录权限。卡槽、运营商、注册、漫游和信号取自 Android 报告的活动订阅。Android 10 没有分域注册详情，仅数据联网时显示的注册结果可能有差异。
 
 若手机可以收短信，但 Android 未向应用提供订阅列表，应用会按卡槽和活动订阅编号查询基带。无法确认卡槽时，界面会标明「系统默认网络」。这些读数只供查看，不用于确认切卡成功、开关移动数据或修改 Wi-Fi 通话。卡槽状态中的 `READY` 表示 SIM 已就绪，网络注册结果请看单独的注册状态行。
+
+**「已注册」表示手机已接入运营商网络。** 关闭移动数据后仍可能显示「已注册」。TG4 没有独立的 VoWiFi 状态检测，不能用这一行判断 Wi-Fi 通话是否可用。
+
+## 用 GitHub Actions 打包
 
 进入 **Actions → Build eSIM-Matrix TG → Run workflow**，选择 `main`。默认只运行测试。需要安装包时，勾选「测试通过后生成 Android 安装包」。成功后从本次运行的 **Artifacts** 下载 `eSIM-Matrix-TG-arm64`，解压后安装 APK。产物保留 14 天，不发布 Release。编译不需要 Telegram 凭据。
 
@@ -23,6 +36,8 @@
 | `/wol 书房` | 按已保存的名称唤醒 |
 | `/wol 02:11:22:33:44:55` | 临时唤醒，不保存 |
 | `/wol del 书房` | 删除设备，原按钮随之失效 |
+
+MAC 地址支持 `02:11:22:33:44:55`、`02-11-22-33-44-55` 和 `021122334455` 三种写法。
 
 只有已绑定的 Telegram 私聊可以使用。备用机按当前子网计算广播地址，向 UDP 9 端口发送一个魔术包。Bot 只确认发包结果，无法据此判断电脑是否开机。
 
