@@ -1,0 +1,672 @@
+diff --git a/README.md b/README.md
+index 9a656a094a6312958115ff9f8aac0f74038545b2..7ad6be6090f9674879147e9ccb50c9798b3cdbc5 100644
+--- a/README.md
++++ b/README.md
+@@ -222,6 +222,7 @@ ESTK MAX 内部拥有两颗独立的物理安全元件。在 eSIM-Matrix 中无
+ | `/list` | 查看卡内 eSIM 列表、**芯片剩余空间 (KB)**、**EID**，通过内联按钮一键切卡 / 5分接码 / 删卡 / 改名 |
+ | `/status` | 查看当前基带漫游注册、运营商、信号强度 (`dBm`)、**宿主机电量/温度**、FlClash 代理与定位联动状态 |
+ | `/battery` | 查看 Telegram 低电量提醒阈值。用 `/battery 25` 设为低于 25% 时提醒（可选 1 到 100 的整数），重启后保留。用 `/battery reset` 恢复默认的 30% |
++| `/wol` | 查看局域网电脑并点按钮唤醒。用 `/wol add 书房 02:11:22:33:44:55` 保存电脑，`/wol 书房` 或 `/wol 02:11:22:33:44:55` 发送魔术包，`/wol del 书房` 删除。仅限绑定的 Telegram 私聊，备用机需与已启用 Wake-on-LAN 的电脑在同一 IPv4 子网 |
+ | `/use <序号>` | **持久切换** 到指定卡（一直保持生效，不自动回滚） |
+ | `/use_temp <序号>` | **临时切换 5 分钟接码**（倒计时结束后全自动切回默认主卡并恢复代理和定位） |
+ | `/default` | 将当前激活的卡片设为**默认主卡** |
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index d1ff786f09fab181a1b6508a4783b9b3f657e4bb..31b12aeaf494bacf783fe411209aac9848622a45 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -3,6 +3,7 @@
+     package="io.github.hg552.esimmatrix">
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
++    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+     <uses-permission android:name="android.permission.BLUETOOTH" />
+     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+diff --git a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/SmsRelayPlugin.kt b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/SmsRelayPlugin.kt
+index e118986c50f88fbb7cb919b0a981be3f5c89dc16..0ab906b33532eb2d02ed8cc436402f843999503d 100644
+--- a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/SmsRelayPlugin.kt
++++ b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/SmsRelayPlugin.kt
+@@ -27,6 +27,10 @@ class SmsRelayPlugin :
+         private val networkExecutor = Executors.newSingleThreadExecutor { runnable ->
+             Thread(runnable, "sms-relay-network").apply { isDaemon = true }
+         }
++        // A long SMS retry sweep must not hold up a local wake request.
++        private val wakeExecutor = Executors.newSingleThreadExecutor { runnable ->
++            Thread(runnable, "gateway-wol").apply { isDaemon = true }
++        }
+ 
+         /** Only one resend sweep may be outstanding at a time. */
+         private val retryInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+@@ -92,6 +96,7 @@ class SmsRelayPlugin :
+             "clearHistory" -> clearHistory(result)
+             "retryFailedHistory" -> retryFailedHistory(call, result)
+             "getDeviceHealth" -> getDeviceHealth(result)
++            "wakeOnLan" -> wakeOnLan(call, result)
+             else -> result.notImplemented()
+         }
+     }
+@@ -702,6 +707,25 @@ class SmsRelayPlugin :
+         }
+     }
+ 
++    private fun wakeOnLan(call: MethodCall, result: MethodChannel.Result) {
++        val context = appContext
++        if (context == null || !isGatewayAvailable()) {
++            result.error("wol_send_failed", "Gateway is unavailable", null)
++            return
++        }
++        val mac = (call.arguments as? Map<*, *>)?.get("mac") as? String
++        wakeExecutor.execute {
++            val error = try {
++                WakeOnLan.send(context, mac)
++            } catch (_: Exception) {
++                "wol_send_failed"
++            }
++            Handler(Looper.getMainLooper()).post {
++                if (error == null) result.success(true) else result.error(error, error, null)
++            }
++        }
++    }
++
+     private fun getDeviceHealth(result: MethodChannel.Result) {
+         val context = appContext ?: run {
+             result.success(emptyMap<String, Any?>())
+diff --git a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/WakeOnLan.kt b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/WakeOnLan.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..349a4287bcc40951b5ab635e14f0a4301c9b6e16
+--- /dev/null
++++ b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/WakeOnLan.kt
+@@ -0,0 +1,43 @@
++package io.github.hg552.esimmatrix
++
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.os.Build
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++
++internal object WakeOnLan {
++    /** One user-initiated snapshot, without requesting a network or changing process routing. */
++    @Suppress("DEPRECATION")
++    fun send(context: Context, mac: String?): String? {
++        val payload = WakeOnLanPacket.encode(mac) ?: return "wol_invalid_mac"
++        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return "wol_no_lan"
++        val active = manager.activeNetwork
++        // A VPN or mobile data may be the default while a physical LAN is connected.
++        val candidates = (listOfNotNull(active) + manager.allNetworks).distinct()
++        for (network in candidates) {
++            val caps = manager.getNetworkCapabilities(network) ?: continue
++            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
++                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
++                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
++                (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
++                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
++            ) continue
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
++                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
++            ) continue
++            val link = manager.getLinkProperties(network) ?: continue
++            val broadcast = link.linkAddresses.firstNotNullOfOrNull {
++                WakeOnLanPacket.broadcastFor(it.address, it.prefixLength)
++            } ?: continue
++            DatagramSocket().use { socket ->
++                network.bindSocket(socket)
++                socket.broadcast = true
++                socket.send(DatagramPacket(payload, payload.size, broadcast, 9))
++            }
++            return null
++        }
++        return "wol_no_lan"
++    }
++}
+diff --git a/android/app/src/main/kotlin/io/github/hg552/esimmatrix/WakeOnLanPacket.kt b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/WakeOnLanPacket.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a92a2b8fbdbf848876bdd02071f01ca31fbf8b47
+--- /dev/null
++++ b/android/app/src/main/kotlin/io/github/hg552/esimmatrix/WakeOnLanPacket.kt
+@@ -0,0 +1,31 @@
++package io.github.hg552.esimmatrix
++
++import java.net.Inet4Address
++import java.net.InetAddress
++import java.nio.ByteBuffer
++
++internal object WakeOnLanPacket {
++    private val macPattern = Regex("[0-9A-F]{12}")
++
++    fun encode(mac: String?): ByteArray? {
++        if (mac == null || !macPattern.matches(mac) || mac == "000000000000") return null
++        val target = ByteArray(6) { mac.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
++        if ((target[0].toInt() and 1) != 0) return null // Multicast or broadcast.
++        // Six sync bytes, followed by sixteen copies of the target MAC.
++        return ByteArray(6 + 16 * 6) { if (it < 6) 0xFF.toByte() else target[it % 6] }
++    }
++
++    fun broadcastFor(address: InetAddress, prefixLength: Int): Inet4Address? {
++        // Neither a default route nor a point-to-point or host route is a LAN.
++        if (address !is Inet4Address || prefixLength !in 1..30) return null
++        val ip = ByteBuffer.wrap(address.address).int
++        val firstOctet = ip ushr 24
++        if (firstOctet == 0 || firstOctet == 127 || firstOctet >= 224) return null
++        val hostMask = -1 ushr prefixLength
++        val host = ip and hostMask
++        if (host == 0 || host == hostMask) return null
++        val broadcast = ip or hostMask
++        if (broadcast == -1) return null // Never fall back to 255.255.255.255.
++        return InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(broadcast).array()) as Inet4Address
++    }
++}
+diff --git a/android/app/src/test/kotlin/io/github/hg552/esimmatrix/WakeOnLanPacketTest.kt b/android/app/src/test/kotlin/io/github/hg552/esimmatrix/WakeOnLanPacketTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab6b97ed57871f016c0aa55f6953271d6c9b21f0
+--- /dev/null
++++ b/android/app/src/test/kotlin/io/github/hg552/esimmatrix/WakeOnLanPacketTest.kt
+@@ -0,0 +1,37 @@
++package io.github.hg552.esimmatrix
++
++import java.net.InetAddress
++
++// Standalone JVM checks. No Android runtime, network lookup or packet transmission.
++fun main() {
++    val mac = byteArrayOf(0x02, 0x13, 0x24, 0x35, 0xAC.toByte(), 0xFE.toByte())
++    val packet = checkNotNull(WakeOnLanPacket.encode("02132435ACFE"))
++    check(packet.size == 102)
++    check(packet.copyOfRange(0, 6).all { it == 0xFF.toByte() })
++    repeat(16) {
++        val start = 6 + it * 6
++        check(packet.copyOfRange(start, start + 6).contentEquals(mac))
++    }
++    check(WakeOnLanPacket.encode("FEFFFFFFFFFF") != null)
++    for (invalid in listOf(
++        null, "", "000000000000", "FFFFFFFFFFFF", "010000000000", "33132435ACFE",
++        "02132435ACF", "02132435ACFE0", "02132435acfe", "02132435ACFG", "02:13:24:35:AC:FE",
++    )) check(WakeOnLanPacket.encode(invalid) == null) { "Accepted invalid MAC: $invalid" }
++
++    fun ip(vararg octets: Int) = InetAddress.getByAddress(ByteArray(octets.size) { octets[it].toByte() })
++    val local = ip(192, 168, 17, 130)
++    check(WakeOnLanPacket.broadcastFor(local, 24) == ip(192, 168, 17, 255))
++    check(WakeOnLanPacket.broadcastFor(local, 20) == ip(192, 168, 31, 255))
++    check(WakeOnLanPacket.broadcastFor(local, 26) == ip(192, 168, 17, 191))
++    check(WakeOnLanPacket.broadcastFor(local, 30) == ip(192, 168, 17, 131))
++    check(WakeOnLanPacket.broadcastFor(ip(10, 5, 17, 20), 8) == ip(10, 255, 255, 255))
++    for (prefix in listOf(-1, 0, 31, 32, 33)) {
++        check(WakeOnLanPacket.broadcastFor(local, prefix) == null)
++    }
++    check(WakeOnLanPacket.broadcastFor(local, 1) == null) // Limited broadcast.
++    check(WakeOnLanPacket.broadcastFor(InetAddress.getByAddress(ByteArray(16)), 24) == null)
++    for (invalid in listOf(
++        ip(0, 0, 0, 0), ip(127, 0, 0, 1), ip(224, 0, 0, 1),
++        ip(192, 168, 17, 0), ip(192, 168, 17, 255), ip(255, 255, 255, 255),
++    )) check(WakeOnLanPacket.broadcastFor(invalid, 24) == null)
++}
+diff --git a/lib/services/remote_gateway_service.dart b/lib/services/remote_gateway_service.dart
+index 0bf41f1f31df631302a8d95ee1a12f9cc1268466..0742e1ab196924b830e9583a39fa2735ca144662 100644
+--- a/lib/services/remote_gateway_service.dart
++++ b/lib/services/remote_gateway_service.dart
+@@ -5,6 +5,7 @@ import 'dart:math';
+ import 'dart:typed_data';
+ 
+ import 'package:flutter/foundation.dart' show visibleForTesting;
++import 'package:flutter/services.dart' show PlatformException;
+ import 'package:logging/logging.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
+@@ -26,6 +27,8 @@ import 'proxy_mapping_resolver.dart';
+ import 'mock_location_service.dart';
+ import 'location_mapping_resolver.dart';
+ 
++part 'telegram_wol.dart';
++
+ /// Distinguishes "argument not supplied" from an explicit null in copyWith.
+ const Object _absent = Object();
+ 
+@@ -2462,6 +2465,7 @@ class RemoteGatewayService {
+           {'command': 'list', 'description': '📋 卡内 eSIM 列表与快捷按钮面板'},
+           {'command': 'status', 'description': '📡 基带漫游、电量温度与芯片空间状态'},
+           {'command': 'battery', 'description': '🔋 查看或设置低电量提醒阈值（如 /battery 30）'},
++          {'command': 'wol', 'description': '🖥 局域网远程开机，管理或唤醒电脑'},
+           {'command': 'keepalive', 'description': '🛡️ 定时自动切卡保号管理'},
+           {'command': 'kick', 'description': '⚡ 快速刷新基带重搜网络 (防跨国漫游搜网卡顿)'},
+           {'command': 'readers', 'description': '🔀 切换物理卡槽 / 读卡器 (SIM 1 / SIM 2)'},
+@@ -2572,6 +2576,10 @@ class RemoteGatewayService {
+     final callbackId = callbackQuery['id'];
+     final data = callbackQuery['data'];
+     if (data is! String || data.isEmpty) return null;
++    final wol = data == 'cmd:wol' || data.startsWith('wol:');
++    if (wol && allowedChat == _localConsoleChatId) {
++      return const _TelegramReply('远程开机仅支持已绑定的 Telegram 私聊。');
++    }
+ 
+     String toast = '⚡ 正在执行...';
+     if (data == 'cmd:list') toast = '📋 正在读取卡内 eSIM 列表...';
+@@ -2601,6 +2609,12 @@ class RemoteGatewayService {
+       );
+     }
+ 
++    if (wol) {
++      return this._wolCommand(
++        '',
++        buttonMac: data == 'cmd:wol' ? null : data.substring(4),
++      );
++    }
+     if (data.startsWith('cmd:')) {
+       return _executeTelegramCommand(data.substring(4), '');
+     }
+@@ -2699,7 +2713,7 @@ class RemoteGatewayService {
+         ? ''
+         : trimmedText.substring(firstNewline + 1).trim();
+     final command = RegExp(
+-      r'^/(start|help|menu|list|status|battery|use|use_temp|back|default|rename|keepalive|keepalive_now|readers|reader|retry_sms|download|download_test|delete|delete_confirm|delete_cancel|announce|guard|guard_toggle|guard_now|proxy|proxy_toggle|proxy_group|proxy_node|location|location_stop|tunnel|kick)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$',
++      r'^/(start|help|menu|list|status|battery|wol|use|use_temp|back|default|rename|keepalive|keepalive_now|readers|reader|retry_sms|download|download_test|delete|delete_confirm|delete_cancel|announce|guard|guard_toggle|guard_now|proxy|proxy_toggle|proxy_group|proxy_node|location|location_stop|tunnel|kick)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$',
+       caseSensitive: false,
+     ).firstMatch(commandLine);
+     if (command == null) return null;
+@@ -2708,6 +2722,14 @@ class RemoteGatewayService {
+     final argument = restLines.isEmpty
+         ? firstArg
+         : (firstArg.isEmpty ? restLines : '$firstArg $restLines');
++    // The dashboard and webhook simulate private chats. Only the real
++    // Telegram owner may manage LAN devices or send a wake-up packet.
++    if (name == 'wol') {
++      if (allowedChat == _localConsoleChatId) {
++        return const _TelegramReply('远程开机仅支持已绑定的 Telegram 私聊。');
++      }
++      return this._wolCommand(argument);
++    }
+     return _executeTelegramCommand(name, argument);
+   }
+ 
+@@ -2846,6 +2868,7 @@ class RemoteGatewayService {
+       _TelegramButton('📍 虚拟定位', 'cmd:location'),
+       _TelegramButton('📡 接码通道状态', 'cmd:tunnel'),
+     ],
++    [_TelegramButton('🖥 局域网远程开机', 'cmd:wol', telegramOnly: true)],
+   ];
+ 
+   static String _shortAlias(String raw, {int maxLen = 12}) {
+@@ -4218,7 +4241,7 @@ class RemoteGatewayService {
+   }
+ 
+   Future<void> _sendTelegramReply(_TelegramReply reply) async {
+-    _sendWebhookNotification(reply);
++    if (!reply.telegramOnly) _sendWebhookNotification(reply);
+     await _sendTelegramOnly(reply);
+   }
+ 
+@@ -4800,10 +4823,11 @@ class _PendingDeletion {
+ }
+ 
+ class _TelegramButton {
+-  const _TelegramButton(this.text, this.callbackData);
++  const _TelegramButton(this.text, this.callbackData, {this.telegramOnly = false});
+ 
+   final String text;
+   final String callbackData;
++  final bool telegramOnly;
+ 
+   Map<String, String> toJson() => {
+     'text': text,
+@@ -4815,21 +4839,29 @@ class _TelegramReply {
+   const _TelegramReply(
+     this.text, {
+     this.keyboard = const <List<_TelegramButton>>[],
++    this.telegramOnly = false,
+   });
+ 
+   final String text;
+   final List<List<_TelegramButton>> keyboard;
+-
+-  Map<String, Object?> toPayload(String chatId) => {
+-    'chat_id': chatId,
+-    'text': text,
+-    if (keyboard.isNotEmpty)
+-      'reply_markup': {
+-        'inline_keyboard': keyboard
+-            .map((row) => row.map((btn) => btn.toJson()).toList())
+-            .toList(),
+-      },
+-  };
++  final bool telegramOnly;
++
++  Map<String, Object?> toPayload(String chatId) {
++    final telegram = chatId != RemoteGatewayService._localConsoleChatId &&
++        chatId != 'webhook';
++    final rows = keyboard
++        .map((row) => [
++          for (final button in row)
++            if (telegram || !button.telegramOnly) button.toJson(),
++        ])
++        .where((row) => row.isNotEmpty)
++        .toList();
++    return {
++      'chat_id': chatId,
++      'text': text,
++      if (rows.isNotEmpty) 'reply_markup': {'inline_keyboard': rows},
++    };
++  }
+ }
+ 
+ class _KeepAliveRule {
+diff --git a/lib/services/sms_relay_service.dart b/lib/services/sms_relay_service.dart
+index 4f544a1fffe5b7d39c0151ade7e857c14d25ed72..01cac76da1429438f2a31747be0ddaf9dfb1c3da 100644
+--- a/lib/services/sms_relay_service.dart
++++ b/lib/services/sms_relay_service.dart
+@@ -359,6 +359,9 @@ class SmsRelayService {
+         await _channel.invokeMethod<Object?>('getDeviceHealth'),
+       );
+ 
++  Future<bool> wakeOnLan(String mac) async =>
++      await _channel.invokeMethod<bool>('wakeOnLan', {'mac': mac}) ?? false;
++
+   static bool isPrivateOrTailnetHost(String rawHost) {
+     final host = rawHost.trim().toLowerCase().replaceAll(RegExp(r'^\[|\]$'), '');
+     if (host == 'localhost' || host == '::1' || host.startsWith('fd7a:115c:a1e0:')) {
+diff --git a/lib/services/telegram_wol.dart b/lib/services/telegram_wol.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..42c59b99ebb4117fa3bc11b1e2dd0321ed98f207
+--- /dev/null
++++ b/lib/services/telegram_wol.dart
+@@ -0,0 +1,131 @@
++part of 'remote_gateway_service.dart';
++
++// Network selection, the broadcast address and UDP port are determined on
++// Android. The bot can supply only a unicast Ethernet address.
++extension _TelegramWol on RemoteGatewayService {
++  static const _devicesKey = 'remote_gateway.telegram_wol.v1';
++  static final _name = RegExp(r'^[a-zA-Z0-9_\u4e00-\u9fff-]{1,16}$');
++  static final _address = RegExp(
++    r'^(?:[0-9A-F]{12}|[0-9A-F]{2}([:-])[0-9A-F]{2}(?:\1[0-9A-F]{2}){4})$',
++  );
++
++  static String? _mac(String input) {
++    final text = input.toUpperCase();
++    if (!_address.hasMatch(text)) return null;
++    final mac = text.replaceAll(':', '').replaceAll('-', '');
++    if (mac == '000000000000' || int.parse(mac[1], radix: 16).isOdd) return null;
++    return mac;
++  }
++
++  static _TelegramReply _panel(Map<String, String> devices, [String? notice]) {
++    return _TelegramReply(
++      [
++        if (notice != null) notice,
++        '🖥 局域网远程开机',
++        if (devices.isNotEmpty) '点击下方设备即可发送魔术包。',
++        '请让备用机和电脑连接同一局域网，并在电脑启用网络唤醒。',
++        '',
++        '保存设备  /wol add 书房 02:11:22:33:44:55',
++        '按名称唤醒  /wol 书房',
++        '临时唤醒  /wol 02:11:22:33:44:55',
++        '删除设备  /wol del 书房',
++      ].join('\n'),
++      telegramOnly: true,
++      keyboard: [
++        for (final item in devices.entries)
++          [
++            _TelegramButton(
++              '⚡ 唤醒 ${item.key} · …${item.value.substring(8)}',
++              'wol:${item.value}',
++            ),
++          ],
++        const [_TelegramButton('🔄 刷新设备', 'cmd:wol')],
++      ],
++    );
++  }
++
++  Future<_TelegramReply> _wolCommand(String argument, {String? buttonMac}) async {
++    const invalid = '请填写有效的单播 MAC 地址，例如 02:11:22:33:44:55。';
++    try {
++      final prefs = await SharedPreferences.getInstance();
++      final raw = prefs.getString(_devicesKey);
++      final devices = raw == null
++          ? <String, String>{}
++          : Map<String, String>.from(jsonDecode(raw) as Map);
++      final parts = argument.trim().split(RegExp(r'\s+'));
++      final verb = parts.first.toLowerCase();
++      String? target;
++      String? label;
++      if (buttonMac != null) {
++        // A stale button must not silently target a replacement computer.
++        if (!devices.containsValue(buttonMac) || _mac(buttonMac) == null) {
++          return _panel(devices, '设备已移除，请刷新列表。');
++        }
++        target = buttonMac;
++        label = devices.keys.firstWhere((key) => devices[key] == buttonMac);
++      } else if (verb == 'add' || verb == 'del') {
++        final add = verb == 'add';
++        if (parts.length != (add ? 3 : 2)) {
++          return _panel(devices, '请按示例输入设备名称和参数。');
++        }
++        final name = parts[1];
++        if (!_name.hasMatch(name) ||
++            const {'add', 'del', 'list'}.contains(name.toLowerCase()) ||
++            _address.hasMatch(name.toUpperCase())) {
++          return _panel(devices, '请用 1 到 16 个汉字、字母、数字、短横线或下划线命名，避开命令和 MAC 地址。');
++        }
++        if (add) {
++          final mac = _mac(parts[2]);
++          if (mac == null) return _panel(devices, invalid);
++          if (devices.containsKey(name) || devices.containsValue(mac)) {
++            return _panel(devices, '设备名称或 MAC 已保存。如需更换，请先删除旧设备。');
++          }
++          if (devices.length >= 20) {
++            return _panel(devices, '已保存 20 台设备，请先删除不用的设备。');
++          }
++          devices[name] = mac;
++        } else if (devices.remove(name) == null) {
++          return _panel(devices, '没有找到这台设备。');
++        }
++        if (!await prefs.setString(_devicesKey, jsonEncode(devices))) {
++          return const _TelegramReply('保存设备列表失败，请重试。', telegramOnly: true);
++        }
++        return _panel(devices, add ? '✅ 已保存 $name' : '✅ 已删除 $name');
++      } else {
++        if (verb.isEmpty || verb == 'list' || parts.length != 1) {
++          return _panel(devices);
++        }
++        final name = parts.single;
++        if (devices.containsKey(name)) label = name;
++        target = _mac(devices[name] ?? name);
++        if (target == null) return _panel(devices, '未找到设备。$invalid');
++      }
++
++      final sent = await _smsRelay
++          .wakeOnLan(target)
++          .timeout(const Duration(seconds: 5));
++      if (sent) {
++        final device = label ?? '尾号 ${target.substring(8)} 的设备';
++        return _TelegramReply(
++          '✅ 已发送唤醒魔术包给 $device。\n请稍后确认电脑是否已开机。',
++          keyboard: const [
++            [_TelegramButton('🖥 返回设备列表', 'cmd:wol')],
++          ],
++          telegramOnly: true,
++        );
++      }
++    } on PlatformException catch (error) {
++      if (error.code == 'wol_no_lan') {
++        return const _TelegramReply(
++          '未找到可用的局域网。请将备用机接入与电脑同一网段的 Wi-Fi 或有线网络。',
++          telegramOnly: true,
++        );
++      }
++    } on TimeoutException {
++      return const _TelegramReply('发送超时，暂时无法确认结果。', telegramOnly: true);
++    } catch (_) {
++      return const _TelegramReply('远程开机操作失败，请检查设备列表和网络。', telegramOnly: true);
++    }
++    return const _TelegramReply('魔术包发送失败，请检查局域网连接和网络权限。', telegramOnly: true);
++  }
++}
+diff --git a/test/services/telegram_wol_test.dart b/test/services/telegram_wol_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..0de5f012ef5f5c092ac5c43be8f37a9a50926dac
+--- /dev/null
++++ b/test/services/telegram_wol_test.dart
+@@ -0,0 +1,165 @@
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:nlpa2/services/remote_gateway_service.dart';
++import 'package:nlpa2/services/remote_profile_controller.dart';
++import 'package:nlpa2/services/sms_relay_service.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++
++class _Relay extends Fake implements SmsRelayService {
++  final calls = <String>[];
++  bool offline = false;
++
++  @override
++  Future<bool> wakeOnLan(String mac) async {
++    calls.add(mac);
++    if (offline) throw PlatformException(code: 'wol_no_lan');
++    return true;
++  }
++}
++
++class _Profiles extends Fake implements RemoteProfileControl {}
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  const owner = 10000001;
++  const mac = '021122334455';
++  const addPc = '/wol add PC 02:11:22:33:44:55';
++  late _Relay relay;
++  late RemoteGatewayService service;
++
++  RemoteGatewayService gateway() =>
++      RemoteGatewayService(smsRelay: relay, profiles: _Profiles());
++
++  setUp(() {
++    SharedPreferences.setMockInitialValues({});
++    relay = _Relay();
++    service = gateway();
++  });
++
++  Future<Map<String, Object?>?> send(
++    String data, {
++    bool callback = false,
++    Object sender = owner,
++    String type = 'private',
++  }) {
++    final chat = {'id': sender, 'type': type};
++    final from = {'id': sender, 'is_bot': false};
++    return service.handleTelegramUpdateForTesting({
++      if (callback)
++        'callback_query': {
++          'id': 'test',
++          'message': {'chat': chat},
++          'from': from,
++          'data': data,
++        }
++      else
++        'message': {'chat': chat, 'from': from, 'text': data},
++    }, sender == 'local' ? 'local' : '$owner');
++  }
++
++  Future<String> pcButton() async {
++    final menu = await send('/wol');
++    final markup = menu!['reply_markup'] as Map;
++    final rows = markup['inline_keyboard'] as List;
++    return rows
++        .whereType<List>()
++        .expand((row) => row)
++        .whereType<Map>()
++        .map((button) => button['callback_data'])
++        .whereType<String>()
++        .firstWhere((data) => data.startsWith('wol:'));
++  }
++
++  test('Android 通道只传递规范化的 MAC，不允许指定网络地址或端口', () async {
++    const channel = MethodChannel('ee.nekoko.sms_relay');
++    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++    final calls = <MethodCall>[];
++    messenger.setMockMethodCallHandler(channel, (call) async {
++      calls.add(call);
++      return true;
++    });
++    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
++    service = RemoteGatewayService(
++      smsRelay: const SmsRelayService(),
++      profiles: _Profiles(),
++    );
++    await send('/wol 02:11:22:33:44:55');
++    expect(calls.single.method, 'wakeOnLan');
++    expect(calls.single.arguments, {'mac': mac});
++  });
++
++  test('允许保存多台设备，旧按钮不会唤醒替换后的同名电脑', () async {
++    await send('/wol add 书房 $mac');
++    final original = await pcButton();
++    await send('/wol add 主机 02AABBCCDDEE');
++    await send('/wol add 书房 02AABBCCDDFF');
++    await send('/wol 书房');
++    await send('/wol del 书房');
++    await send('/wol add 书房 02AABBCCDDFF');
++    await send(original, callback: true);
++    await send('/wol 主机');
++    await send('/wol 书房');
++    expect(relay.calls, [mac, '02AABBCCDDEE', '02AABBCCDDFF']);
++  });
++
++  test('保存设备后可跨实例按名称或按钮唤醒，删除后旧按钮失效', () async {
++    expect((await send('/wol'))?['text'], contains('/wol'));
++    await send(addPc);
++    service = gateway();
++    final button = await pcButton();
++    expect(relay.calls, isEmpty);
++    await send('/wol PC');
++    expect(relay.calls, [mac]);
++    await send(button, callback: true);
++    expect(relay.calls, [mac, mac]);
++    await send('/wol del PC');
++    service = gateway();
++    await send(button, callback: true);
++    await send('/wol PC');
++    expect(relay.calls, [mac, mac]);
++  });
++
++  test('直接唤醒时每条命令只发送一次规范化后的 MAC', () async {
++    for (final target in ['02-11-22-33-44-55', mac, '02:aa:bb:cc:dd:ee']) {
++      final reply = await send('/wol $target');
++      expect(reply?['text'], allOf(contains('魔术包'), contains('已发送')));
++    }
++    expect(relay.calls, [mac, mac, '02AABBCCDDEE']);
++  });
++
++  test('拒绝非法地址、广播、组播和全零地址', () async {
++    for (final target in [
++      '02:11:22:33:44',
++      '02:11-22:33:44:55',
++      '02:11:22:33:44:55 192.168.1.255 7',
++      '0211223344GG',
++      'FF:FF:FF:FF:FF:FF',
++      '01:00:5e:00:00:01',
++      '000000000000',
++    ]) {
++      await send('/wol $target');
++    }
++    expect(relay.calls, isEmpty);
++  });
++
++  test('非主人、群组及本地控制台均无法通过命令或按钮发包', () async {
++    await send(addPc);
++    final button = await pcButton();
++    for (final callback in [false, true]) {
++      final data = callback ? button : '/wol $mac';
++      await send(data, callback: callback, sender: owner + 1);
++      await send(data, callback: callback, type: 'group');
++      final local = await send(data, callback: callback, sender: 'local');
++      expect(local?['text'], contains('仅支持已绑定的 Telegram 私聊'));
++    }
++    expect(relay.calls, isEmpty);
++  });
++
++  test('没有局域网时提示连接 Wi-Fi，不报告发送成功', () async {
++    relay.offline = true;
++    final reply = await send('/wol $mac');
++    expect(reply?['text'], contains('Wi-Fi'));
++    expect(reply?['text'], isNot(contains('已发送')));
++    expect(relay.calls, [mac]);
++  });
++}

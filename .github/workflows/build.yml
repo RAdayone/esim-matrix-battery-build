@@ -2,6 +2,11 @@ name: Build eSIM-Matrix TG
 
 on:
   workflow_dispatch:
+    inputs:
+      build_apk:
+        description: '测试通过后生成 Android 安装包（不勾选则只测试）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -11,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  apk:
+  android:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -41,17 +46,22 @@ jobs:
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$MATRIX_REV"
           git apply --index --whitespace=error ../telegram-battery.patch ../coexist.patch ../wifi-calling-ui.patch
+          git apply --index --whitespace=error ../wake-on-lan.patch
           git diff --cached --stat
           test -s android/app/community.jks
           chmod +x android/gradlew rust_builder/cargokit/run_build_tool.sh
 
-      - name: Prepare JDK 17, Android SDK and Rust ARM64
+      - name: Prepare JDK 17
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
           echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
           java -version
+
+      - name: Prepare Android NDK and Rust ARM64 for packaging
+        if: inputs.build_apk == true
+        run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [[ ! -x "$sdkmanager" ]]; then
             sdkmanager=$(find -L "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n1)
@@ -65,6 +75,17 @@ jobs:
           rustup toolchain install "$CARGOKIT_TOOLCHAIN" --profile minimal --target aarch64-linux-android
           cargo +"$CARGOKIT_TOOLCHAIN" fetch --locked --manifest-path source/rust/Cargo.toml
 
+      - name: Check Wake-on-LAN packet bytes and subnet broadcast addresses
+        working-directory: source
+        run: |
+          pkg=io/github/hg552/esimmatrix
+          main="android/app/src/main/kotlin/$pkg"
+          out="$RUNNER_TEMP/wol-classes"
+          kotlinc -classpath "$ANDROID_HOME/platforms/android-36/android.jar" \
+            "$main/WakeOnLanPacket.kt" "$main/WakeOnLan.kt" \
+            "android/app/src/test/kotlin/$pkg/WakeOnLanPacketTest.kt" -d "$out"
+          kotlin -classpath "$out" io.github.hg552.esimmatrix.WakeOnLanPacketTestKt
+
       - name: Prepare Flutter 3.47.2
         run: |
           git clone --quiet --depth 1 --branch 3.47.2 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
@@ -77,7 +98,9 @@ jobs:
         working-directory: source
         run: |
           flutter pub get --enforce-lockfile
+          dart analyze lib/services/telegram_wol.dart test/services/telegram_wol_test.dart
           flutter test --no-pub --reporter expanded --concurrency=2 \
+            test/services/telegram_wol_test.dart \
             test/widgets/vowifi_control_card_test.dart \
             test/services/vowifi_platform_service_test.dart \
             test/services/device_health_alerts_test.dart \
@@ -85,6 +108,7 @@ jobs:
             test/services/remote_gateway_dashboard_test.dart
 
       - name: Build ARM64 with the m gateway enabled
+        if: inputs.build_apk == true
         working-directory: source
         run: |
           flutter build apk --release --no-pub --no-tree-shake-icons \
@@ -95,6 +119,7 @@ jobs:
             '--dart-define=APP_DISPLAY_NAME=eSIM-Matrix TG'
 
       - name: Verify signature, app ID, gateway and native library
+        if: inputs.build_apk == true
         run: |
           apk=source/build/app/outputs/flutter-apk/app-m-release.apk
           tools="$ANDROID_HOME/build-tools/36.0.0"
@@ -113,6 +138,7 @@ jobs:
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
 
       - name: Save the verified APK
+        if: inputs.build_apk == true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: eSIM-Matrix-TG-arm64
